@@ -597,3 +597,29 @@ func TestAPIFailuresAreNotCachedAgainstMarkets(t *testing.T) {
 		t.Errorf("markets were not retried after the API recovered (%d calls)", n)
 	}
 }
+
+func TestSkipReasonsAreLoggedWhenNothingPassesTheFilters(t *testing.T) {
+	h := newHarness(t, testConfig(true), false)
+	var logs strings.Builder
+	h.bot.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+	thin := liquidMarket("THIN")
+	thin.volume24h = "5.00"
+	wide := liquidMarket("WIDE")
+	wide.yesBid, wide.yesAsk = "0.2000", "0.6000"
+	h.kalshi.markets = []fakeMarket{thin, wide}
+	h.cycle(t)
+
+	for _, want := range []string{"no markets passed the filters", "low_volume:1", "wide_spread:1"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log output missing %q:\n%s", want, logs.String())
+		}
+	}
+
+	logs.Reset()
+	h.kalshi.markets = append(h.kalshi.markets, liquidMarket("GOOD"))
+	h.cycle(t)
+	if strings.Contains(logs.String(), "skipped_by_reason") {
+		t.Errorf("skip breakdown logged at info level despite a candidate:\n%s", logs.String())
+	}
+}

@@ -169,7 +169,12 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	}
 	candidates, skipped := b.selectCandidates(markets, acct, now)
 	stats := cycleStats{scanned: len(markets), candidates: len(candidates)}
-	b.log.Debug("markets filtered", "skipped_by_reason", skipped)
+	// Each market is counted under the first filter it fails.
+	if len(candidates) == 0 && len(markets) > 0 {
+		b.log.Info("no markets passed the filters", "skipped_by_reason", skipped)
+	} else {
+		b.log.Debug("markets filtered", "skipped_by_reason", skipped)
+	}
 
 	forecastsLeft, err := b.forecastBudget(ctx, now)
 	if err != nil {
