@@ -16,6 +16,7 @@ import (
 	"kalshi-claude-bot/internal/config"
 	"kalshi-claude-bot/internal/forecaster"
 	"kalshi-claude-bot/internal/kalshi"
+	"kalshi-claude-bot/internal/logging"
 	"kalshi-claude-bot/internal/store"
 )
 
@@ -38,7 +39,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}
-	logger := newLogger(cfg)
+	logger := logging.New(os.Stderr, cfg.LogFormat, cfg.LogLevel)
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -89,14 +90,6 @@ func run() error {
 	return err
 }
 
-func newLogger(cfg config.Config) *slog.Logger {
-	opts := &slog.HandlerOptions{Level: cfg.LogLevel}
-	if cfg.LogFormat == "json" {
-		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
-	}
-	return slog.New(slog.NewTextHandler(os.Stderr, opts))
-}
-
 func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
 	env := "production"
 	if client.IsDemo() {
@@ -107,6 +100,9 @@ func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
 		"web_search", cfg.ClaudeWebSearch, "bankroll_usd", cfg.BankrollUSD, "min_edge", cfg.MinEdge,
 		"kelly_fraction", cfg.KellyFraction, "max_bet_pct", cfg.MaxBetPct,
 		"max_daily_loss_usd", cfg.MaxDailyLossUSD, "poll_interval", cfg.PollInterval, "db", cfg.DBPath,
+	}
+	if cfg.MonthlyBudgetUSD > 0 {
+		attrs = append(attrs, "monthly_budget_usd", cfg.MonthlyBudgetUSD)
 	}
 	switch {
 	case cfg.DryRun:

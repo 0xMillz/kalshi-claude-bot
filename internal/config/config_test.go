@@ -42,7 +42,7 @@ func TestLoadDefaults(t *testing.T) {
 		t.Errorf("default base URL %q is not the demo environment", c.KalshiBaseURL)
 	}
 	if c.ClaudeModel != "claude-sonnet-4-6" || c.MaxSpread != 0.10 || c.MinTimeToExpiry != time.Hour ||
-		c.ReevalInterval != 6*time.Hour || c.PollInterval != 5*time.Minute || c.LogLevel != slog.LevelInfo {
+		c.ReevalInterval != 6*time.Hour || c.PollInterval != 5*time.Minute || c.LogLevel != slog.LevelInfo || c.LogFormat != "auto" {
 		t.Errorf("unexpected defaults: %+v", c)
 	}
 	if c.HasKalshiCredentials() {

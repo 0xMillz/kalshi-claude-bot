@@ -144,11 +144,15 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 	}
 
 	var usage struct{ in, out, searches int64 }
+	// A failed forecast is still billed for the turns that completed.
+	billed := func() Forecast {
+		return Forecast{Model: c.model, InputTokens: usage.in, OutputTokens: usage.out, WebSearches: usage.searches}
+	}
 	reminded := false
 	for range maxTurns {
 		resp, err := c.client.Messages.New(ctx, params)
 		if err != nil {
-			return Forecast{}, describeAPIError(err)
+			return billed(), describeAPIError(err)
 		}
 		usage.in += resp.Usage.InputTokens
 		usage.out += resp.Usage.OutputTokens
@@ -161,7 +165,7 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 			}
 			f, err := parseForecast([]byte(call.JSON.Input.Raw()))
 			if err != nil {
-				return Forecast{}, err
+				return billed(), err
 			}
 			f.Model = c.model
 			f.EvaluatedAt = now
@@ -176,18 +180,18 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 			params.Messages = append(params.Messages, resp.ToParam())
 		case anthropic.StopReasonEndTurn:
 			if reminded {
-				return Forecast{}, errors.New("forecaster: model did not call submit_forecast")
+				return billed(), errors.New("forecaster: model did not call submit_forecast")
 			}
 			reminded = true
 			params.Messages = append(params.Messages, resp.ToParam(),
 				anthropic.NewUserMessage(anthropic.NewTextBlock("Call submit_forecast now with your final forecast.")))
 		case anthropic.StopReasonRefusal:
-			return Forecast{}, fmt.Errorf("%w (category %q)", ErrRefused, resp.StopDetails.Category)
+			return billed(), fmt.Errorf("%w (category %q)", ErrRefused, resp.StopDetails.Category)
 		default:
-			return Forecast{}, fmt.Errorf("forecaster: response ended with stop_reason %q before a forecast was submitted", resp.StopReason)
+			return billed(), fmt.Errorf("forecaster: response ended with stop_reason %q before a forecast was submitted", resp.StopReason)
 		}
 	}
-	return Forecast{}, fmt.Errorf("forecaster: no forecast after %d turns", maxTurns)
+	return billed(), fmt.Errorf("forecaster: no forecast after %d turns", maxTurns)
 }
 
 func describeAPIError(err error) error {

@@ -34,6 +34,7 @@ internal/kalshi      REST client: signing, retries, markets, orderbook, portfoli
 internal/forecaster  Claude client, prompt, forecast validation
 internal/strategy    fees, Kelly sizing, filters, decision engine (pure functions)
 internal/store       SQLite: forecast history, orders, daily equity baseline
+internal/logging     logger setup and the console log format
 internal/bot         the cycle that ties the above together
 ```
 
@@ -218,6 +219,35 @@ Failures specific to a market (a refusal, invalid output) are cached for an hour
 bad credentials are not held against the market: an outage stops forecasting for the rest of the
 cycle, and a rejected key or model fails the cycle with a clear error.
 
+## Model spend and budget
+
+Forecasts are the only thing that costs money to run; scanning Kalshi is free. Each forecast is
+priced from the token and search counts the API reports, at the list price for `CLAUDE_MODEL`
+(override with `CLAUDE_INPUT_USD_PER_MTOK` and `CLAUDE_OUTPUT_USD_PER_MTOK`), and logged as
+`cost_usd`. With web search on, a forecast on Claude Sonnet 5.5 costs roughly $0.10 to $0.15,
+almost all of it input tokens from search results.
+
+Set `MONTHLY_BUDGET_USD` to pace that spend across the UTC calendar month:
+
+- The budget accrues linearly. A forecast is made only when the amount accrued so far covers what
+  has been spent this month plus the estimated cost of the next forecast, so the budget lasts
+  exactly as long as the month does.
+- Allowance left unspent, for example while the bot was off, is carried forward and used at no
+  more than twice the even daily rate in any 24 hours, instead of in one burst.
+- The estimate is the average cost of the last seven days' forecasts.
+
+Every cycle logs a `model budget` line with the month's spend, the allowance accrued to date and
+whether the bot is on pace or waiting. The count caps (`MAX_FORECASTS_PER_CYCLE`,
+`MAX_FORECASTS_PER_DAY`) still apply on top.
+
+The bot only sees its own spend, taken from its database. Other use of the same API key is not
+counted, and neither is a call that fails before the API reports usage. Treat the Anthropic
+Console as the source of truth and keep a spend limit there as the backstop.
+
+```bash
+sqlite3 kalshi-bot.db "select date(evaluated_at,'unixepoch') day, count(*) forecasts, sum(input_tokens) input, sum(output_tokens) output, sum(web_searches) searches from forecasts where model != '' group by day order by day desc limit 14"
+```
+
 ## Safety controls
 
 - **Dry run** by default. Paper orders go to the same store as live ones, flagged `dry_run`.
@@ -259,6 +289,8 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `POLL_INTERVAL_SECONDS` | `300` | Time between cycles |
 | `REEVAL_INTERVAL_HOURS` | `6` | Forecast cache lifetime |
 | `SERIES_TICKERS` | empty | Restrict the scan to these series |
+| `MONTHLY_BUDGET_USD` | `0` | Model spend to pace evenly over the calendar month; `0` turns pacing off |
+| `LOG_FORMAT` | `auto` | `pretty`, `text` (logfmt) or `json`. `auto` is `pretty` on a terminal and `text` when output is redirected |
 
 ## Inspecting state
 

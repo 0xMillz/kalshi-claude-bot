@@ -179,6 +179,36 @@ func (s *Store) CountModelCallsSince(ctx context.Context, t time.Time) (int, err
 	return n, nil
 }
 
+// Usage is what the model consumed across a set of forecasts.
+type Usage struct {
+	Model        string
+	Calls        int
+	InputTokens  int64
+	OutputTokens int64
+	WebSearches  int64
+}
+
+// UsageSince totals model usage per model from t onward.
+func (s *Store) UsageSince(ctx context.Context, t time.Time) ([]Usage, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT model, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+		       COALESCE(SUM(web_searches), 0)
+		FROM forecasts WHERE evaluated_at >= ? AND model != '' GROUP BY model ORDER BY model`, t.Unix())
+	if err != nil {
+		return nil, fmt.Errorf("store: model usage: %w", err)
+	}
+	defer rows.Close()
+	var out []Usage
+	for rows.Next() {
+		var u Usage
+		if err := rows.Scan(&u.Model, &u.Calls, &u.InputTokens, &u.OutputTokens, &u.WebSearches); err != nil {
+			return nil, fmt.Errorf("store: model usage: %w", err)
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
 type OrderRecord struct {
 	ClientOrderID string
 	OrderID       string

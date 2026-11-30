@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"kalshi-claude-bot/internal/budget"
 	"kalshi-claude-bot/internal/config"
 	"kalshi-claude-bot/internal/forecaster"
 	"kalshi-claude-bot/internal/kalshi"
@@ -621,5 +622,51 @@ func TestSkipReasonsAreLoggedWhenNothingPassesTheFilters(t *testing.T) {
 	h.cycle(t)
 	if strings.Contains(logs.String(), "skipped_by_reason") {
 		t.Errorf("skip breakdown logged at info level despite a candidate:\n%s", logs.String())
+	}
+}
+
+func TestMonthlyBudgetPacesForecasts(t *testing.T) {
+	cfg := testConfig(true)
+	// $30 over November's 30 days accrues at $1 a day.
+	cfg.MonthlyBudgetUSD = 30
+	cfg.ClaudeModel = "stub-model"
+	cfg.Pricing = budget.Pricing{InputPerMTok: 2, OutputPerMTok: 10, PerSearch: 0.01}
+	h := newHarness(t, cfg, false)
+	var logs strings.Builder
+	h.bot.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+	monthStart := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	for _, ticker := range []string{"A", "B", "C"} {
+		m := liquidMarket(ticker)
+		m.expires = monthStart.Add(72 * time.Hour)
+		h.kalshi.markets = append(h.kalshi.markets, m)
+		f := forecast(0.46)
+		f.InputTokens = 50_000 // $0.10 at $2 per million
+		h.fc.forecasts[ticker] = f
+	}
+
+	*h.clock = monthStart.Add(15 * time.Minute)
+	h.cycle(t)
+	if calls := h.fc.called(); len(calls) != 0 {
+		t.Fatalf("forecast %v with about a cent of allowance accrued", calls)
+	}
+	if !strings.Contains(logs.String(), "forecasts_deferred=3") || !strings.Contains(logs.String(), "waiting about") {
+		t.Errorf("budget status not logged:\n%s", logs.String())
+	}
+
+	// Six hours in, $0.25 has accrued: enough for two $0.10 forecasts while
+	// the third is still estimated at the $0.12 default.
+	*h.clock = monthStart.Add(6 * time.Hour)
+	h.cycle(t)
+	if calls := h.fc.called(); len(calls) != 2 {
+		t.Fatalf("forecast %v, want two forecasts", calls)
+	}
+
+	usage, err := h.store.UsageSince(context.Background(), monthStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(usage) != 1 || usage[0].Calls != 2 || usage[0].InputTokens != 100_000 {
+		t.Errorf("usage = %+v", usage)
 	}
 }

@@ -11,8 +11,10 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
+	"kalshi-claude-bot/internal/budget"
 	"kalshi-claude-bot/internal/config"
 	"kalshi-claude-bot/internal/forecaster"
 	"kalshi-claude-bot/internal/kalshi"
@@ -143,6 +145,9 @@ func (a *account) hold(ticker, eventTicker string) {
 
 type cycleStats struct {
 	scanned, candidates, cacheHits, forecasts, forecastErrors, orders int
+	// deferred counts candidates left unforecast because of budget pacing.
+	deferred int
+	costUSD  float64
 }
 
 // RunCycle performs one scan-forecast-trade pass.
@@ -180,6 +185,10 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	pace, err := b.modelPace(ctx, now)
+	if err != nil {
+		return err
+	}
 	perEvent := make(map[string]int)
 
 	for _, m := range candidates {
@@ -206,12 +215,21 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 			if forecastsLeft <= 0 || perEvent[m.EventTicker] >= b.cfg.MaxForecastsPerEvent {
 				continue
 			}
+			if pace != nil && pace.Blocked() != "" {
+				stats.deferred++
+				continue
+			}
 			var called bool
 			rec, called, err = b.evaluate(ctx, m, now)
 			if called {
 				forecastsLeft--
 				perEvent[m.EventTicker]++
 				stats.forecasts++
+				cost := b.cfg.Pricing.Cost(rec.InputTokens, rec.OutputTokens, rec.WebSearches)
+				stats.costUSD += cost
+				if pace != nil {
+					pace.Spend(cost)
+				}
 			}
 			if err != nil {
 				switch {
@@ -237,12 +255,97 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 		}
 	}
 
-	b.log.Info("cycle complete",
+	attrs := []any{
 		"markets_scanned", stats.scanned, "candidates", stats.candidates,
 		"cached_forecasts", stats.cacheHits, "new_forecasts", stats.forecasts,
 		"forecast_errors", stats.forecastErrors, "orders", stats.orders,
-		"dry_run", b.cfg.DryRun, "duration", b.now().Sub(started).Round(time.Millisecond))
+	}
+	if b.cfg.Pricing.Known() {
+		attrs = append(attrs, "model_cost_usd", round4(stats.costUSD))
+	}
+	attrs = append(attrs, "dry_run", b.cfg.DryRun, "duration", b.now().Sub(started).Round(time.Millisecond))
+	b.log.Info("cycle complete", attrs...)
+	if pace != nil {
+		b.logPace(*pace, stats.deferred)
+	}
 	return nil
+}
+
+const (
+	// A forecast's cost is estimated from recent history once there is
+	// enough of it, and from these typical figures before then.
+	estimateWindow   = 7 * 24 * time.Hour
+	estimateMinCalls = 5
+	typicalInput     = 45_000
+	typicalOutput    = 1_000
+	typicalSearches  = 2
+)
+
+// modelPace loads this month's model spend for budget pacing. It returns nil
+// when no monthly budget is set.
+func (b *Bot) modelPace(ctx context.Context, now time.Time) (*budget.Pace, error) {
+	if b.cfg.MonthlyBudgetUSD <= 0 {
+		return nil, nil
+	}
+	monthStart, _ := budget.MonthBounds(now)
+	month, _, err := b.spendSince(ctx, monthStart)
+	if err != nil {
+		return nil, err
+	}
+	day, _, err := b.spendSince(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		return nil, err
+	}
+	recent, calls, err := b.spendSince(ctx, now.Add(-estimateWindow))
+	if err != nil {
+		return nil, err
+	}
+	estimate := b.cfg.Pricing.Cost(typicalInput, typicalOutput, typicalSearches)
+	if calls >= estimateMinCalls {
+		estimate = recent / float64(calls)
+	}
+	return &budget.Pace{
+		BudgetUSD:     b.cfg.MonthlyBudgetUSD,
+		MonthSpentUSD: month,
+		DaySpentUSD:   day,
+		EstimateUSD:   estimate,
+		Now:           now,
+	}, nil
+}
+
+func (b *Bot) spendSince(ctx context.Context, t time.Time) (usd float64, calls int, err error) {
+	usage, err := b.store.UsageSince(ctx, t)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, u := range usage {
+		// History recorded under another model keeps that model's price.
+		price := b.cfg.Pricing
+		if u.Model != b.cfg.ClaudeModel {
+			if in, out, ok := budget.ListPrice(u.Model); ok {
+				price.InputPerMTok, price.OutputPerMTok = in, out
+			}
+		}
+		usd += price.Cost(u.InputTokens, u.OutputTokens, u.WebSearches)
+		calls += u.Calls
+	}
+	return usd, calls, nil
+}
+
+func (b *Bot) logPace(pace budget.Pace, deferred int) {
+	status := "on pace"
+	switch pace.Blocked() {
+	case budget.BlockedAheadOfPace:
+		wait := strings.TrimSuffix(max(pace.Wait(), time.Minute).Round(time.Minute).String(), "0s")
+		status = fmt.Sprintf("waiting about %s for the next forecast's allowance", wait)
+	case budget.BlockedCatchUpCap:
+		status = "at the 24h catch-up cap"
+	}
+	b.log.Info("model budget",
+		"month_spent_usd", round2(pace.MonthSpentUSD), "month_budget_usd", pace.BudgetUSD,
+		"allowance_to_date_usd", round2(pace.AccruedUSD()), "last_24h_usd", round2(pace.DaySpentUSD),
+		"max_24h_usd", round2(pace.DayCapUSD()), "per_forecast_usd", round4(pace.EstimateUSD),
+		"forecasts_deferred", deferred, "status", status)
 }
 
 func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, error) {
@@ -547,6 +650,8 @@ func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec
 	}
 
 	fc, ferr := b.forecaster.Forecast(ctx, marketContext(m, meta))
+	// Failed forecasts report the usage they were billed for.
+	rec.InputTokens, rec.OutputTokens, rec.WebSearches = fc.InputTokens, fc.OutputTokens, fc.WebSearches
 	if ferr != nil {
 		if ctx.Err() != nil {
 			return rec, true, ctx.Err()
@@ -569,14 +674,18 @@ func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec
 	rec.SettlementRisk = string(fc.SettlementRisk)
 	rec.Confidence = string(fc.Confidence)
 	rec.Reasoning = fc.Reasoning
-	rec.InputTokens, rec.OutputTokens, rec.WebSearches = fc.InputTokens, fc.OutputTokens, fc.WebSearches
 	if err := b.store.SaveForecast(ctx, rec); err != nil {
 		return rec, true, err
 	}
-	b.log.Info("forecast",
+	attrs := []any{
 		"ticker", m.Ticker, "probability", rec.Probability, "settlement_risk", rec.SettlementRisk,
 		"confidence", rec.Confidence, "reasoning", rec.Reasoning, "model", rec.Model,
-		"input_tokens", rec.InputTokens, "output_tokens", rec.OutputTokens, "web_searches", rec.WebSearches)
+		"input_tokens", rec.InputTokens, "output_tokens", rec.OutputTokens, "web_searches", rec.WebSearches,
+	}
+	if b.cfg.Pricing.Known() {
+		attrs = append(attrs, "cost_usd", round4(b.cfg.Pricing.Cost(rec.InputTokens, rec.OutputTokens, rec.WebSearches)))
+	}
+	b.log.Info("forecast", attrs...)
 	return rec, true, nil
 }
 

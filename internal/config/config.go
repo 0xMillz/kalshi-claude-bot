@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"kalshi-claude-bot/internal/budget"
 )
 
 type Config struct {
@@ -22,6 +25,13 @@ type Config struct {
 	ClaudeEffort      string
 	ClaudeWebSearch   bool
 	ClaudeMaxSearches int
+
+	// MonthlyBudgetUSD paces model spend across the calendar month; 0 turns
+	// pacing off.
+	MonthlyBudgetUSD float64
+	// Pricing is zero when the model's price is not known, in which case
+	// costs are not reported.
+	Pricing budget.Pricing
 
 	BankrollUSD         float64
 	MinEdge             float64
@@ -73,6 +83,13 @@ func Load() (Config, error) {
 		ClaudeWebSearch:   r.boolean("CLAUDE_WEB_SEARCH", true),
 		ClaudeMaxSearches: r.integer("CLAUDE_MAX_SEARCHES", 3),
 
+		MonthlyBudgetUSD: r.float("MONTHLY_BUDGET_USD", 0),
+		Pricing: budget.Pricing{
+			InputPerMTok:  r.float("CLAUDE_INPUT_USD_PER_MTOK", 0),
+			OutputPerMTok: r.float("CLAUDE_OUTPUT_USD_PER_MTOK", 0),
+			PerSearch:     r.float("WEB_SEARCH_USD_PER_1000", 10) / 1000,
+		},
+
 		BankrollUSD:         r.float("BANKROLL_USD", 100),
 		MinEdge:             r.float("MIN_EDGE", 0.05),
 		MaxEdge:             r.float("MAX_EDGE", 0.30),
@@ -99,7 +116,10 @@ func Load() (Config, error) {
 
 		DryRun:    r.boolean("DRY_RUN", true),
 		DBPath:    r.str("DB_PATH", "kalshi-bot.db"),
-		LogFormat: strings.ToLower(r.str("LOG_FORMAT", "text")),
+		LogFormat: strings.ToLower(r.str("LOG_FORMAT", "auto")),
+	}
+	if !c.Pricing.Known() {
+		c.Pricing.InputPerMTok, c.Pricing.OutputPerMTok, _ = budget.ListPrice(c.ClaudeModel)
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(r.str("LOG_LEVEL", "info"))); err != nil {
 		r.fail("LOG_LEVEL", "must be debug, info, warn, or error")
@@ -141,7 +161,12 @@ func (c Config) validate() []error {
 	check(c.MaxForecastsPerEvent > 0, "MAX_FORECASTS_PER_EVENT must be positive")
 	check(c.MaxMarketsPerScan > 0, "MAX_MARKETS_PER_SCAN must be positive")
 	check(c.ClaudeMaxSearches > 0, "CLAUDE_MAX_SEARCHES must be positive")
-	check(c.LogFormat == "text" || c.LogFormat == "json", "LOG_FORMAT must be text or json")
+	check(c.MonthlyBudgetUSD >= 0, "MONTHLY_BUDGET_USD must not be negative")
+	check(c.Pricing.InputPerMTok >= 0 && c.Pricing.OutputPerMTok >= 0 && c.Pricing.PerSearch >= 0,
+		"CLAUDE_INPUT_USD_PER_MTOK, CLAUDE_OUTPUT_USD_PER_MTOK and WEB_SEARCH_USD_PER_1000 must not be negative")
+	check(c.MonthlyBudgetUSD == 0 || c.Pricing.Known(),
+		"MONTHLY_BUDGET_USD needs a price for CLAUDE_MODEL %q: set CLAUDE_INPUT_USD_PER_MTOK and CLAUDE_OUTPUT_USD_PER_MTOK", c.ClaudeModel)
+	check(slices.Contains([]string{"auto", "pretty", "text", "json"}, c.LogFormat), "LOG_FORMAT must be auto, pretty, text or json")
 	switch c.ClaudeEffort {
 	case "", "low", "medium", "high", "xhigh", "max":
 	default:
