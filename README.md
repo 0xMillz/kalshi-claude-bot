@@ -1,0 +1,307 @@
+# kalshi-claude-bot
+
+An automated trading bot for [Kalshi](https://kalshi.com) event contracts. It asks Claude for an
+independent probability on each market, compares that with the live price, and buys when the gap
+is larger than fees plus a configurable margin. Positions are sized with fractional Kelly and held
+to settlement.
+
+> **This software places real orders with real money when `DRY_RUN=false` on the production URL.**
+> It is not financial advice and comes with no warranty. A language model's forecasts can be
+> confidently wrong, and a well-calibrated forecast can still lose. Start in dry-run, then the
+> demo exchange, and only risk money you can afford to lose.
+
+## How it works
+
+Every `POLL_INTERVAL_SECONDS` the bot runs one cycle:
+
+1. **Account** (live only). Read balance and positions. If equity has dropped
+   `MAX_DAILY_LOSS_USD` from the day's first reading, stop here until the next UTC day.
+2. **Scan**. List open markets (`GET /markets`, paginated, multivariate combos excluded).
+3. **Pre-filter**, with no model calls: binary and active, two-sided quote, spread at most
+   `MAX_SPREAD_CENTS`, at least `MIN_HOURS_TO_EXPIRY` left, enough 24h volume, not already held,
+   not in an event already held, not on order cooldown. Survivors are ranked by 24h volume.
+4. **Forecast**. Reuse the cached forecast if it is still fresh; otherwise ask Claude, within
+   the per-cycle, per-event and per-day budgets. Claude never sees the price.
+5. **Decide**. Compute the fee-adjusted edge on YES and on NO, take the better side, and size it.
+   This runs first against the listing quote, then again against a fresh orderbook.
+6. **Execute**. Record the decision in SQLite, then either log it (`DRY_RUN=true`) or submit an
+   immediate-or-cancel limit order at the top-of-book price.
+
+```
+cmd/bot              entrypoint, flags, signal handling
+internal/config      environment and .env loading, validation
+internal/kalshi      REST client: signing, retries, markets, orderbook, portfolio, V2 orders
+internal/forecaster  Claude client, prompt, forecast validation
+internal/strategy    fees, Kelly sizing, filters, decision engine (pure functions)
+internal/store       SQLite: forecast history, orders, daily equity baseline
+internal/bot         the cycle that ties the above together
+```
+
+## Quick start (dry run)
+
+Requires Go 1.26 or newer. No Kalshi account is needed for a dry run: market data is public.
+
+```bash
+cp .env.example .env
+```
+
+Set `ANTHROPIC_API_KEY` in `.env` (see below), then run a single cycle:
+
+```bash
+go run ./cmd/bot -once
+```
+
+Or leave it polling until you press Ctrl-C:
+
+```bash
+go run ./cmd/bot
+```
+
+In dry-run the bot logs each intended order as `DRY RUN: would place order` and records it as a
+paper trade, so sizing, exposure limits and cooldowns behave as they would live. Nothing is sent to
+`POST /portfolio/events/orders`.
+
+The default `KALSHI_BASE_URL` is the demo exchange, whose prices are not realistic. For a
+meaningful dry run, point it at production market data, still with `DRY_RUN=true`:
+
+```
+KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
+```
+
+Every forecast is a paid Claude API call. The defaults allow up to 10 per cycle and 200 per day;
+lower `MAX_FORECASTS_PER_CYCLE` and `MAX_FORECASTS_PER_DAY` while you are experimenting.
+
+## Anthropic API key
+
+Create a key in the Claude Console at <https://platform.claude.com/settings/keys> and put it in `.env`:
+
+```
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+The default model is `claude-sonnet-4-6`. Any model with adaptive thinking works, so
+`CLAUDE_MODEL=claude-sonnet-5-5` (newer and cheaper per token) or `claude-opus-5-5` are drop-in
+changes. With `CLAUDE_WEB_SEARCH=true` the model can look up current facts before answering; web
+search is billed per search on top of tokens.
+
+## Kalshi demo API keys
+
+Demo and production are separate environments with separate accounts and keys.
+
+1. Create a demo account at <https://demo.kalshi.co>.
+2. Open **Account & security → API Keys** and click **Create Key**.
+3. Choose **RSA** (Ed25519 is selected by default; this bot supports both).
+4. Save the private key file that downloads. It cannot be shown again. Copy the **Key ID**.
+
+```bash
+mkdir -p ~/.kalshi && mv ~/Downloads/<downloaded-key-file> ~/.kalshi/demo.key && chmod 600 ~/.kalshi/demo.key
+```
+
+Alternatively, generate the key pair yourself so the private key never leaves your machine, and
+paste the public key into the same API Keys page:
+
+```bash
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out ~/.kalshi/demo.key
+```
+
+```bash
+openssl rsa -in ~/.kalshi/demo.key -pubout -out ~/.kalshi/demo.pub
+```
+
+Then in `.env`:
+
+```
+KALSHI_BASE_URL=https://external-api.demo.kalshi.co/trade-api/v2
+KALSHI_KEY_ID=<the Key ID>
+KALSHI_PRIVATE_KEY_PATH=/Users/you/.kalshi/demo.key
+```
+
+The key needs the `read` and `write::trade` scopes, which a key created in the UI has by default.
+PKCS#1 (`BEGIN RSA PRIVATE KEY`) and PKCS#8 (`BEGIN PRIVATE KEY`) PEM files are both accepted;
+password-protected keys are not. On startup the bot calls `GET /portfolio/balance` to verify the
+credentials and logs the balance.
+
+## Tests
+
+```bash
+go test ./...
+```
+
+The suite needs no network access or credentials. It covers RSA-PSS and Ed25519 signing (verified
+against the public key), PEM parsing, retry behaviour, the V2 order body, fee and Kelly math, every
+filter, forecast validation, the Claude request shape (against a local fake API), the SQLite store,
+and full bot cycles against a fake exchange: dry-run, live placement, the circuit breaker, forecast
+caching and budgets, and reconciliation of orders with an unknown outcome.
+
+## Going live
+
+1. Run in dry-run against production data for a while and read the `forecast` and
+   `DRY RUN: would place order` log lines. Check whether you would have taken those trades.
+2. Trade the demo exchange: demo keys, demo URL, `DRY_RUN=false`.
+3. Only then switch to production keys and the production URL, with a small `BANKROLL_USD` and
+   `MAX_DAILY_LOSS_USD`.
+
+`DRY_RUN` defaults to `true`, and the bot refuses to start live without Kalshi credentials. Use a
+separate `DB_PATH` per environment so demo history does not mix with production.
+
+## The decision in detail
+
+For a forecast probability `p` of YES, a YES ask `a_yes` and a NO ask `a_no` (the NO ask is one
+minus the best YES bid):
+
+| | YES | NO |
+| - | - | - |
+| Win probability `q` | `p` | `1 - p` |
+| Price `c` | `a_yes` | `a_no` |
+| Fee per contract `f` | `rate × c × (1 - c)` | `rate × c × (1 - c)` |
+| Net edge | `q - c - f` | `q - c - f` |
+
+`rate` is `TAKER_FEE_RATE` (0.07) times the series' `fee_multiplier` from the API, with any
+event-level override applied. Series on the flat fee schedule are skipped.
+
+The side with the larger net edge is taken if that edge is at least `MIN_EDGE`. Size is then:
+
+```
+all-in cost   = c + f
+full Kelly    = (q - all-in cost) / (1 - all-in cost)
+stake share   = min(full Kelly × KELLY_FRACTION, MAX_BET_PCT)     (halved for medium settlement risk)
+budget        = min(bankroll × stake share, available cash, remaining exposure budget)
+contracts     = min(floor(budget / all-in cost), contracts available at the ask)
+```
+
+Kalshi rounds the fee up to the next cent on the whole order, which matters for small orders (one
+contract at 50¢ pays 2¢, not 1.75¢). After sizing, the bot recomputes the net edge with the actual
+rounded fee and drops the trade if it no longer clears `MIN_EDGE`.
+
+Example: `p = 0.65`, YES ask 50¢, bankroll $1,000, quarter Kelly, 5% cap. Fee is 1.75¢, so the net
+edge is 13.25¢. Full Kelly is `0.1325 / 0.4825 = 27.5%`; a quarter of that is 6.9%, capped at 5% =
+$50, which buys 96 contracts for $48.00 plus $1.68 in fees.
+
+A trade is skipped when:
+
+- settlement risk is `high`, or the model reports `low` confidence in its own information;
+- the gross edge exceeds `MAX_EDGE` (a 30-point disagreement with a liquid market usually means the
+  model is missing news, not that it found free money);
+- the spread, time to expiry, or volume limits fail;
+- there is no size at the ask, no cash, or no room under `MAX_TOTAL_EXPOSURE_PCT`;
+- the bot already holds the market, or any market in the same event.
+
+## Forecasting
+
+Each request gives Claude the current UTC time, the series, event and market titles, the YES
+outcome label, both rules texts, the close and expiration times, any early-close condition, and
+the settlement sources. It returns, through a `submit_forecast` tool call:
+
+| Field | Meaning |
+| - | - |
+| `estimated_probability` | Probability of YES, clamped to 0.01–0.99 |
+| `settlement_risk` | `low` / `medium` / `high`: chance the market settles against a plain reading of the question |
+| `confidence` | `low` / `medium` / `high`: how well-informed the estimate is |
+| `reasoning` | Two or three sentences tied to the resolution rules |
+
+**Keeping prices away from the model.** The prompt is built from a `MarketContext` struct that has
+no price, size or volume fields, so there is nothing to leak; a test fails if such a field is ever
+added. Web search results exclude Kalshi, Polymarket, PredictIt, Metaculus, Manifold and several
+odds sites, and the prompt tells the model to disregard any odds it does come across. The search
+block list is best-effort: it cannot guarantee the model never reads a number that tracks the
+market.
+
+**Caching.** Every evaluation is stored. A forecast is reused until the first of:
+
+- `REEVAL_INTERVAL_HOURS` has passed;
+- a quarter of the time that remained until expiry when it was made has passed (minimum 15 minutes),
+  so forecasts refresh faster as a market approaches resolution;
+- the YES mid has moved more than `STALE_PRICE_MOVE_CENTS` since it was made, which suggests the
+  market has learned something the forecast has not.
+
+Failures specific to a market (a refusal, invalid output) are cached for an hour. API outages and
+bad credentials are not held against the market: an outage stops forecasting for the rest of the
+cycle, and a rejected key or model fails the cycle with a clear error.
+
+## Safety controls
+
+- **Dry run** by default. Paper orders go to the same store as live ones, flagged `dry_run`.
+- **Daily loss circuit breaker.** In live mode the first equity reading of each UTC day (cash plus
+  position value, from `GET /portfolio/balance`) is the baseline. Once equity is
+  `MAX_DAILY_LOSS_USD` below it, new orders stop until the next UTC day, even if equity recovers.
+  This counts unrealised losses and fees, not only settled ones. Deposits and withdrawals move
+  equity too: a withdrawal can trip the breaker and a deposit can mask a loss.
+- **Limit orders only**, immediate-or-cancel at the price read from the book. Nothing rests, so
+  there are no stale orders to manage, and the fill can never be worse than the limit.
+- **Orders are never blindly retried.** A `429` is retried because the exchange did not process it.
+  A `5xx`, timeout or dropped connection is recorded as `unknown`; the market stays blocked and the
+  next cycle reads the order back from `GET /portfolio/orders` by its `client_order_id`.
+- **Deterministic `client_order_id`**, a hash of ticker, side and the forecast's timestamp. One
+  forecast can produce at most one order per side. The ID is written to SQLite before the request
+  is sent, so a crash mid-request leaves a record to reconcile.
+- **Exposure caps** per position (`MAX_BET_PCT`), across the portfolio (`MAX_TOTAL_EXPOSURE_PCT`),
+  and one position per event.
+- **Graceful shutdown.** SIGINT or SIGTERM stops the loop; an order already in flight is allowed to
+  finish so its outcome is recorded.
+
+## Configuration
+
+All settings are environment variables; `.env` is loaded if present (`-env <path>` to use another
+file). [.env.example](.env.example) documents every one. The main ones:
+
+| Variable | Default | Purpose |
+| - | - | - |
+| `KALSHI_BASE_URL` | demo | API root including `/trade-api/v2` |
+| `KALSHI_KEY_ID`, `KALSHI_PRIVATE_KEY_PATH` | empty | Required for live trading |
+| `ANTHROPIC_API_KEY` | none | Required |
+| `CLAUDE_MODEL` | `claude-sonnet-4-6` | Forecasting model |
+| `DRY_RUN` | `true` | Log orders instead of sending them |
+| `BANKROLL_USD` | `100` | Capital to size against |
+| `MIN_EDGE` | `0.05` | Minimum net edge per contract, in dollars |
+| `KELLY_FRACTION` | `0.25` | Share of full Kelly |
+| `MAX_BET_PCT` | `0.02` | Per-position cap, share of bankroll |
+| `MAX_DAILY_LOSS_USD` | `10` | Circuit breaker threshold |
+| `POLL_INTERVAL_SECONDS` | `300` | Time between cycles |
+| `REEVAL_INTERVAL_HOURS` | `6` | Forecast cache lifetime |
+| `SERIES_TICKERS` | empty | Restrict the scan to these series |
+
+## Inspecting state
+
+The database is plain SQLite:
+
+```bash
+sqlite3 kalshi-bot.db "select datetime(evaluated_at,'unixepoch'), ticker, probability, settlement_risk, confidence, reasoning from forecasts order by id desc limit 10"
+```
+
+```bash
+sqlite3 kalshi-bot.db "select datetime(created_at,'unixepoch'), ticker, side, contracts, price, status, round(net_edge,4), dry_run from orders order by created_at desc limit 20"
+```
+
+The `forecasts` table keeps every evaluation, not just the latest, so you can score the model's
+calibration against how markets actually resolved before trusting it with money.
+
+## Notes on the Kalshi API
+
+A few things differ from older descriptions of the API, and the client follows the current docs:
+
+- **Orders use V2.** `POST /portfolio/orders` now returns `410 Gone`. Orders go to
+  `POST /portfolio/events/orders`, which quotes everything from the YES side: buying YES is a
+  `bid`, and buying NO at price `c` is an `ask` at `1 - c`.
+- **Prices and sizes are fixed-point strings** (`"0.5600"`, `"10.00"`). The client keeps prices as
+  integers in units of $0.0001 so an order is sent at exactly the level read from the book. The bot
+  trades whole contracts only.
+- **The orderbook holds bids only**, sorted ascending. The YES ask is one minus the best NO bid.
+- **Markets have no single expiration time.** The bot uses the earlier of `close_time` and
+  `expected_expiration_time`; for markets that can close early, `close_time` is often days after
+  the event actually resolves.
+- **Signing** covers `timestamp_ms + METHOD + path`, where the path includes `/trade-api/v2` and
+  excludes the query string. Each retry is re-signed, because Kalshi rejects timestamps more than
+  30 seconds old.
+
+## Limitations
+
+- The bot only opens positions. It does not exit early, hedge, or rebalance; capital is tied up
+  until settlement.
+- It takes liquidity at the ask and only the top level of the book, so it pays the spread and the
+  taker fee on every trade.
+- `MAX_MARKETS_PER_SCAN` caps the scan at the newest markets. Kalshi lists many thousands, so
+  set `SERIES_TICKERS` to focus on the areas you want.
+- Fee waivers and maker rebates are ignored, which overstates costs slightly.
+- The circuit breaker is per UTC day and resets at midnight UTC.
+- The live order path is covered by tests against a fake exchange built from Kalshi's published
+  schema. Exercise it on the demo exchange before production.

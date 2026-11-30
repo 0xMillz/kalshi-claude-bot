@@ -1,0 +1,343 @@
+// Package store persists the bot's state in SQLite: forecast history (which
+// doubles as the evaluation cache), every order decision, and the daily
+// equity baseline behind the loss circuit breaker.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS forecasts (
+	id              INTEGER PRIMARY KEY AUTOINCREMENT,
+	ticker          TEXT    NOT NULL,
+	event_ticker    TEXT    NOT NULL DEFAULT '',
+	model           TEXT    NOT NULL DEFAULT '',
+	probability     REAL    NOT NULL DEFAULT 0,
+	settlement_risk TEXT    NOT NULL DEFAULT '',
+	confidence      TEXT    NOT NULL DEFAULT '',
+	reasoning       TEXT    NOT NULL DEFAULT '',
+	error           TEXT    NOT NULL DEFAULT '',
+	fee_rate        REAL    NOT NULL DEFAULT 0,
+	yes_mid         REAL    NOT NULL DEFAULT 0,
+	input_tokens    INTEGER NOT NULL DEFAULT 0,
+	output_tokens   INTEGER NOT NULL DEFAULT 0,
+	web_searches    INTEGER NOT NULL DEFAULT 0,
+	evaluated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS forecasts_ticker_time ON forecasts (ticker, evaluated_at DESC);
+CREATE INDEX IF NOT EXISTS forecasts_time ON forecasts (evaluated_at);
+
+CREATE TABLE IF NOT EXISTS orders (
+	client_order_id TEXT    PRIMARY KEY,
+	order_id        TEXT    NOT NULL DEFAULT '',
+	ticker          TEXT    NOT NULL,
+	event_ticker    TEXT    NOT NULL DEFAULT '',
+	side            TEXT    NOT NULL,
+	price           REAL    NOT NULL,
+	contracts       INTEGER NOT NULL,
+	filled          REAL    NOT NULL DEFAULT 0,
+	cost_usd        REAL    NOT NULL DEFAULT 0,
+	fee_usd         REAL    NOT NULL DEFAULT 0,
+	status          TEXT    NOT NULL,
+	dry_run         INTEGER NOT NULL,
+	probability     REAL    NOT NULL DEFAULT 0,
+	net_edge        REAL    NOT NULL DEFAULT 0,
+	error           TEXT    NOT NULL DEFAULT '',
+	closes_at       INTEGER NOT NULL DEFAULT 0,
+	created_at      INTEGER NOT NULL,
+	updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS orders_ticker_time ON orders (ticker, created_at);
+CREATE INDEX IF NOT EXISTS orders_status ON orders (status);
+
+CREATE TABLE IF NOT EXISTS daily_equity (
+	day         TEXT    PRIMARY KEY,
+	start_cents INTEGER NOT NULL,
+	last_cents  INTEGER NOT NULL,
+	halted_at   INTEGER NOT NULL DEFAULT 0
+);
+`
+
+type OrderStatus string
+
+const (
+	// OrderPending is written before the request is sent, so a crash between
+	// the write and the response still leaves a record to reconcile.
+	OrderPending         OrderStatus = "pending"
+	OrderFilled          OrderStatus = "filled"
+	OrderPartiallyFilled OrderStatus = "partially_filled"
+	OrderUnfilled        OrderStatus = "unfilled"
+	OrderRejected        OrderStatus = "rejected"
+	// OrderUnknown means the exchange may or may not have processed the order.
+	OrderUnknown  OrderStatus = "unknown"
+	OrderNotFound OrderStatus = "not_found"
+	OrderDryRun   OrderStatus = "dry_run"
+)
+
+var ErrDuplicateOrder = errors.New("store: order with this client_order_id already recorded")
+
+type Store struct {
+	db *sql.DB
+}
+
+// Open creates or opens the database at path. Use ":memory:" for tests.
+func Open(ctx context.Context, path string) (*Store, error) {
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+	if err != nil {
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	// One connection serialises writes and keeps an in-memory database alive
+	// for the lifetime of the Store.
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: apply schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+type ForecastRecord struct {
+	Ticker         string
+	EventTicker    string
+	Model          string
+	Probability    float64
+	SettlementRisk string
+	Confidence     string
+	Reasoning      string
+	// Error is set when the evaluation failed. Failures are cached too, so a
+	// market the model cannot forecast is not retried on every poll.
+	Error string
+	// FeeRate is the taker fee rate in force for the market at evaluation.
+	FeeRate float64
+	// YesMid is the YES mid price at evaluation. It is never shown to the
+	// model; it lets the bot detect that the market has since moved.
+	YesMid       float64
+	InputTokens  int64
+	OutputTokens int64
+	WebSearches  int64
+	EvaluatedAt  time.Time
+}
+
+func (s *Store) SaveForecast(ctx context.Context, r ForecastRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO forecasts (ticker, event_ticker, model, probability, settlement_risk, confidence,
+			reasoning, error, fee_rate, yes_mid, input_tokens, output_tokens, web_searches, evaluated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.Ticker, r.EventTicker, r.Model, r.Probability, r.SettlementRisk, r.Confidence,
+		r.Reasoning, r.Error, r.FeeRate, r.YesMid, r.InputTokens, r.OutputTokens, r.WebSearches, r.EvaluatedAt.Unix())
+	if err != nil {
+		return fmt.Errorf("store: save forecast: %w", err)
+	}
+	return nil
+}
+
+// LatestForecast returns the most recent evaluation of ticker, if any.
+func (s *Store) LatestForecast(ctx context.Context, ticker string) (ForecastRecord, bool, error) {
+	var (
+		r  ForecastRecord
+		at int64
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT ticker, event_ticker, model, probability, settlement_risk, confidence, reasoning, error,
+			fee_rate, yes_mid, input_tokens, output_tokens, web_searches, evaluated_at
+		FROM forecasts WHERE ticker = ? ORDER BY evaluated_at DESC, id DESC LIMIT 1`, ticker).
+		Scan(&r.Ticker, &r.EventTicker, &r.Model, &r.Probability, &r.SettlementRisk, &r.Confidence, &r.Reasoning,
+			&r.Error, &r.FeeRate, &r.YesMid, &r.InputTokens, &r.OutputTokens, &r.WebSearches, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ForecastRecord{}, false, nil
+	}
+	if err != nil {
+		return ForecastRecord{}, false, fmt.Errorf("store: latest forecast: %w", err)
+	}
+	r.EvaluatedAt = time.Unix(at, 0).UTC()
+	return r, true, nil
+}
+
+// CountModelCallsSince counts evaluations that reached the model, successful
+// or not, since t. It backs the daily forecast budget.
+func (s *Store) CountModelCallsSince(ctx context.Context, t time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM forecasts WHERE evaluated_at >= ? AND model != ''`, t.Unix()).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: count forecasts: %w", err)
+	}
+	return n, nil
+}
+
+type OrderRecord struct {
+	ClientOrderID string
+	OrderID       string
+	Ticker        string
+	EventTicker   string
+	Side          string
+	// Price is the limit price per contract on Side, in dollars.
+	Price     float64
+	Contracts int64
+	Filled    float64
+	// CostUSD is what the filled contracts cost, excluding fees.
+	CostUSD     float64
+	FeeUSD      float64
+	Status      OrderStatus
+	DryRun      bool
+	Probability float64
+	NetEdge     float64
+	Error       string
+	ClosesAt    time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+func (s *Store) InsertOrder(ctx context.Context, r OrderRecord) error {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO orders (client_order_id, order_id, ticker, event_ticker, side, price, contracts, filled,
+			cost_usd, fee_usd, status, dry_run, probability, net_edge, error, closes_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (client_order_id) DO NOTHING`,
+		r.ClientOrderID, r.OrderID, r.Ticker, r.EventTicker, r.Side, r.Price, r.Contracts, r.Filled,
+		r.CostUSD, r.FeeUSD, string(r.Status), r.DryRun, r.Probability, r.NetEdge, r.Error,
+		r.ClosesAt.Unix(), r.CreatedAt.Unix(), r.CreatedAt.Unix())
+	if err != nil {
+		return fmt.Errorf("store: insert order: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrDuplicateOrder
+	}
+	return nil
+}
+
+// OrderUpdate is the outcome of an order once the exchange has answered.
+type OrderUpdate struct {
+	ClientOrderID string
+	OrderID       string
+	Status        OrderStatus
+	Filled        float64
+	CostUSD       float64
+	FeeUSD        float64
+	Error         string
+	At            time.Time
+}
+
+func (s *Store) UpdateOrder(ctx context.Context, u OrderUpdate) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE orders SET order_id = CASE WHEN ? != '' THEN ? ELSE order_id END,
+			status = ?, filled = ?, cost_usd = ?, fee_usd = ?, error = ?, updated_at = ?
+		WHERE client_order_id = ?`,
+		u.OrderID, u.OrderID, string(u.Status), u.Filled, u.CostUSD, u.FeeUSD, u.Error, u.At.Unix(), u.ClientOrderID)
+	if err != nil {
+		return fmt.Errorf("store: update order: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("store: update order: no order with client_order_id %q", u.ClientOrderID)
+	}
+	return nil
+}
+
+const orderColumns = `client_order_id, order_id, ticker, event_ticker, side, price, contracts, filled, cost_usd,
+	fee_usd, status, dry_run, probability, net_edge, error, closes_at, created_at, updated_at`
+
+func (s *Store) queryOrders(ctx context.Context, where string, args ...any) ([]OrderRecord, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+orderColumns+" FROM orders WHERE "+where+" ORDER BY created_at", args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: query orders: %w", err)
+	}
+	defer rows.Close()
+	var out []OrderRecord
+	for rows.Next() {
+		var (
+			r                        OrderRecord
+			status                   string
+			closes, created, updated int64
+		)
+		if err := rows.Scan(&r.ClientOrderID, &r.OrderID, &r.Ticker, &r.EventTicker, &r.Side, &r.Price, &r.Contracts,
+			&r.Filled, &r.CostUSD, &r.FeeUSD, &status, &r.DryRun, &r.Probability, &r.NetEdge, &r.Error,
+			&closes, &created, &updated); err != nil {
+			return nil, fmt.Errorf("store: scan order: %w", err)
+		}
+		r.Status = OrderStatus(status)
+		r.ClosesAt = time.Unix(closes, 0).UTC()
+		r.CreatedAt = time.Unix(created, 0).UTC()
+		r.UpdatedAt = time.Unix(updated, 0).UTC()
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UnresolvedOrders returns live orders whose outcome was never confirmed.
+func (s *Store) UnresolvedOrders(ctx context.Context) ([]OrderRecord, error) {
+	return s.queryOrders(ctx, "dry_run = 0 AND status IN (?, ?)", string(OrderPending), string(OrderUnknown))
+}
+
+// OrdersSince returns every order decision recorded since t in the given
+// mode. The bot uses it to enforce the per-market cooldown.
+func (s *Store) OrdersSince(ctx context.Context, t time.Time, dryRun bool) ([]OrderRecord, error) {
+	return s.queryOrders(ctx, "created_at >= ? AND dry_run = ?", t.Unix(), dryRun)
+}
+
+// OpenPaperOrders returns dry-run orders on markets that have not closed yet.
+// They stand in for positions when no real account is involved.
+func (s *Store) OpenPaperOrders(ctx context.Context, now time.Time) ([]OrderRecord, error) {
+	return s.queryOrders(ctx, "dry_run = 1 AND closes_at > ?", now.Unix())
+}
+
+// DayEquity is the account equity baseline for one UTC day.
+type DayEquity struct {
+	Day        string
+	StartCents int64
+	LastCents  int64
+	HaltedAt   time.Time
+}
+
+// LossCents is the drawdown from the day's first observation; negative when
+// the account is up.
+func (d DayEquity) LossCents() int64 { return d.StartCents - d.LastCents }
+
+func (d DayEquity) Halted() bool { return !d.HaltedAt.IsZero() }
+
+// ObserveEquity records the latest equity for day, establishing the day's
+// starting equity on the first call.
+func (s *Store) ObserveEquity(ctx context.Context, day string, equityCents int64) (DayEquity, error) {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO daily_equity (day, start_cents, last_cents) VALUES (?, ?, ?)
+		ON CONFLICT (day) DO UPDATE SET last_cents = excluded.last_cents`, day, equityCents, equityCents)
+	if err != nil {
+		return DayEquity{}, fmt.Errorf("store: observe equity: %w", err)
+	}
+	d := DayEquity{Day: day}
+	var halted int64
+	err = s.db.QueryRowContext(ctx,
+		`SELECT start_cents, last_cents, halted_at FROM daily_equity WHERE day = ?`, day).
+		Scan(&d.StartCents, &d.LastCents, &halted)
+	if err != nil {
+		return DayEquity{}, fmt.Errorf("store: read equity: %w", err)
+	}
+	if halted != 0 {
+		d.HaltedAt = time.Unix(halted, 0).UTC()
+	}
+	return d, nil
+}
+
+// HaltDay latches the circuit breaker for day. It stays tripped even if
+// equity later recovers.
+func (s *Store) HaltDay(ctx context.Context, day string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE daily_equity SET halted_at = ? WHERE day = ? AND halted_at = 0`, at.Unix(), day)
+	if err != nil {
+		return fmt.Errorf("store: halt day: %w", err)
+	}
+	return nil
+}

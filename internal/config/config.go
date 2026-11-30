@@ -1,0 +1,256 @@
+// Package config loads the bot's settings from environment variables.
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	KalshiBaseURL        string
+	KalshiKeyID          string
+	KalshiPrivateKeyPath string
+
+	AnthropicAPIKey   string
+	ClaudeModel       string
+	ClaudeEffort      string
+	ClaudeWebSearch   bool
+	ClaudeMaxSearches int
+
+	BankrollUSD         float64
+	MinEdge             float64
+	MaxEdge             float64
+	KellyFraction       float64
+	MaxBetPct           float64
+	MaxTotalExposurePct float64
+	MaxDailyLossUSD     float64
+	TakerFeeRate        float64
+
+	MaxSpread       float64
+	MinTimeToExpiry time.Duration
+	MaxTimeToExpiry time.Duration
+	MinVolume24h    float64
+	SeriesTickers   []string
+
+	PollInterval         time.Duration
+	ReevalInterval       time.Duration
+	StalePriceMove       float64
+	OrderCooldown        time.Duration
+	MaxForecastsPerCycle int
+	MaxForecastsPerDay   int
+	MaxForecastsPerEvent int
+	MaxMarketsPerScan    int
+
+	DryRun    bool
+	DBPath    string
+	LogLevel  slog.Level
+	LogFormat string
+}
+
+// HasKalshiCredentials reports whether signed requests are possible.
+func (c Config) HasKalshiCredentials() bool {
+	return c.KalshiKeyID != "" && c.KalshiPrivateKeyPath != ""
+}
+
+// Load reads the configuration from the environment, reporting every invalid
+// or missing setting at once.
+func Load() (Config, error) {
+	r := reader{}
+	c := Config{
+		KalshiBaseURL:        r.str("KALSHI_BASE_URL", "https://external-api.demo.kalshi.co/trade-api/v2"),
+		KalshiKeyID:          r.str("KALSHI_KEY_ID", ""),
+		KalshiPrivateKeyPath: r.str("KALSHI_PRIVATE_KEY_PATH", ""),
+
+		AnthropicAPIKey:   r.str("ANTHROPIC_API_KEY", ""),
+		ClaudeModel:       r.str("CLAUDE_MODEL", "claude-sonnet-4-6"),
+		ClaudeEffort:      strings.ToLower(r.str("CLAUDE_EFFORT", "")),
+		ClaudeWebSearch:   r.boolean("CLAUDE_WEB_SEARCH", true),
+		ClaudeMaxSearches: r.integer("CLAUDE_MAX_SEARCHES", 3),
+
+		BankrollUSD:         r.float("BANKROLL_USD", 100),
+		MinEdge:             r.float("MIN_EDGE", 0.05),
+		MaxEdge:             r.float("MAX_EDGE", 0.30),
+		KellyFraction:       r.float("KELLY_FRACTION", 0.25),
+		MaxBetPct:           r.float("MAX_BET_PCT", 0.02),
+		MaxTotalExposurePct: r.float("MAX_TOTAL_EXPOSURE_PCT", 0.50),
+		MaxDailyLossUSD:     r.float("MAX_DAILY_LOSS_USD", 10),
+		TakerFeeRate:        r.float("TAKER_FEE_RATE", 0.07),
+
+		MaxSpread:       r.float("MAX_SPREAD_CENTS", 10) / 100,
+		MinTimeToExpiry: r.duration("MIN_HOURS_TO_EXPIRY", 1, time.Hour),
+		MaxTimeToExpiry: r.duration("MAX_DAYS_TO_EXPIRY", 30, 24*time.Hour),
+		MinVolume24h:    r.float("MIN_VOLUME_24H", 500),
+		SeriesTickers:   r.list("SERIES_TICKERS"),
+
+		PollInterval:         r.duration("POLL_INTERVAL_SECONDS", 300, time.Second),
+		ReevalInterval:       r.duration("REEVAL_INTERVAL_HOURS", 6, time.Hour),
+		StalePriceMove:       r.float("STALE_PRICE_MOVE_CENTS", 5) / 100,
+		OrderCooldown:        r.duration("ORDER_COOLDOWN_HOURS", 24, time.Hour),
+		MaxForecastsPerCycle: r.integer("MAX_FORECASTS_PER_CYCLE", 10),
+		MaxForecastsPerDay:   r.integer("MAX_FORECASTS_PER_DAY", 200),
+		MaxForecastsPerEvent: r.integer("MAX_FORECASTS_PER_EVENT", 2),
+		MaxMarketsPerScan:    r.integer("MAX_MARKETS_PER_SCAN", 10000),
+
+		DryRun:    r.boolean("DRY_RUN", true),
+		DBPath:    r.str("DB_PATH", "kalshi-bot.db"),
+		LogFormat: strings.ToLower(r.str("LOG_FORMAT", "text")),
+	}
+	if err := c.LogLevel.UnmarshalText([]byte(r.str("LOG_LEVEL", "info"))); err != nil {
+		r.fail("LOG_LEVEL", "must be debug, info, warn, or error")
+	}
+	r.errs = append(r.errs, c.validate()...)
+	return c, errors.Join(r.errs...)
+}
+
+func (c Config) validate() []error {
+	var errs []error
+	check := func(ok bool, format string, args ...any) {
+		if !ok {
+			errs = append(errs, fmt.Errorf(format, args...))
+		}
+	}
+	check(c.AnthropicAPIKey != "", "ANTHROPIC_API_KEY is required")
+	check((c.KalshiKeyID == "") == (c.KalshiPrivateKeyPath == ""),
+		"KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH must be set together")
+	check(c.DryRun || c.HasKalshiCredentials(),
+		"KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH are required when DRY_RUN=false")
+	check(c.BankrollUSD > 0, "BANKROLL_USD must be positive")
+	check(c.MinEdge > 0 && c.MinEdge < 1, "MIN_EDGE must be between 0 and 1 (dollars of edge per contract)")
+	check(c.MaxEdge == 0 || c.MaxEdge > c.MinEdge, "MAX_EDGE must be greater than MIN_EDGE, or 0 to disable")
+	check(c.KellyFraction > 0 && c.KellyFraction <= 1, "KELLY_FRACTION must be in (0, 1]")
+	check(c.MaxBetPct > 0 && c.MaxBetPct <= 1, "MAX_BET_PCT must be in (0, 1]")
+	check(c.MaxTotalExposurePct > 0 && c.MaxTotalExposurePct <= 1, "MAX_TOTAL_EXPOSURE_PCT must be in (0, 1]")
+	check(c.MaxDailyLossUSD > 0, "MAX_DAILY_LOSS_USD must be positive")
+	check(c.TakerFeeRate >= 0 && c.TakerFeeRate < 1, "TAKER_FEE_RATE must be in [0, 1)")
+	check(c.MaxSpread > 0 && c.MaxSpread < 1, "MAX_SPREAD_CENTS must be between 0 and 100")
+	check(c.MinTimeToExpiry >= 0, "MIN_HOURS_TO_EXPIRY must not be negative")
+	check(c.MaxTimeToExpiry == 0 || c.MaxTimeToExpiry > c.MinTimeToExpiry,
+		"MAX_DAYS_TO_EXPIRY must be later than MIN_HOURS_TO_EXPIRY, or 0 to disable")
+	check(c.PollInterval >= 10*time.Second, "POLL_INTERVAL_SECONDS must be at least 10")
+	check(c.ReevalInterval > 0, "REEVAL_INTERVAL_HOURS must be positive")
+	check(c.StalePriceMove >= 0, "STALE_PRICE_MOVE_CENTS must not be negative")
+	check(c.OrderCooldown >= 0, "ORDER_COOLDOWN_HOURS must not be negative")
+	check(c.MaxForecastsPerCycle > 0, "MAX_FORECASTS_PER_CYCLE must be positive")
+	check(c.MaxForecastsPerDay > 0, "MAX_FORECASTS_PER_DAY must be positive")
+	check(c.MaxForecastsPerEvent > 0, "MAX_FORECASTS_PER_EVENT must be positive")
+	check(c.MaxMarketsPerScan > 0, "MAX_MARKETS_PER_SCAN must be positive")
+	check(c.ClaudeMaxSearches > 0, "CLAUDE_MAX_SEARCHES must be positive")
+	check(c.LogFormat == "text" || c.LogFormat == "json", "LOG_FORMAT must be text or json")
+	switch c.ClaudeEffort {
+	case "", "low", "medium", "high", "xhigh", "max":
+	default:
+		check(false, "CLAUDE_EFFORT must be low, medium, high, xhigh, or max")
+	}
+	return errs
+}
+
+type reader struct{ errs []error }
+
+func (r *reader) fail(key, problem string) {
+	r.errs = append(r.errs, fmt.Errorf("%s %s", key, problem))
+}
+
+func (r *reader) str(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func (r *reader) float(key string, fallback float64) float64 {
+	raw := r.str(key, "")
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		r.fail(key, "must be a number")
+		return fallback
+	}
+	return v
+}
+
+func (r *reader) integer(key string, fallback int) int {
+	raw := r.str(key, "")
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		r.fail(key, "must be a whole number")
+		return fallback
+	}
+	return v
+}
+
+func (r *reader) boolean(key string, fallback bool) bool {
+	raw := r.str(key, "")
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		r.fail(key, "must be true or false")
+		return fallback
+	}
+	return v
+}
+
+// duration reads a number expressed in unit, e.g. hours or seconds.
+func (r *reader) duration(key string, fallback float64, unit time.Duration) time.Duration {
+	return time.Duration(r.float(key, fallback) * float64(unit))
+}
+
+func (r *reader) list(key string) []string {
+	var out []string
+	for _, item := range strings.Split(r.str(key, ""), ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// LoadDotEnv sets variables from a KEY=VALUE file without overriding ones
+// already present in the environment. A missing file is not an error.
+func LoadDotEnv(path string) error {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for n := 1; scanner.Scan(); n++ {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
+		key = strings.TrimSpace(key)
+		if !ok || key == "" {
+			return fmt.Errorf("%s:%d: expected KEY=VALUE", path, n)
+		}
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		} else if i := strings.Index(value, " #"); i >= 0 {
+			value = strings.TrimSpace(value[:i])
+		}
+		if _, set := os.LookupEnv(key); !set {
+			if err := os.Setenv(key, value); err != nil {
+				return fmt.Errorf("%s:%d: %w", path, n, err)
+			}
+		}
+	}
+	return scanner.Err()
+}

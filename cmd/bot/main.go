@@ -1,0 +1,119 @@
+// Command bot scans Kalshi markets, forecasts them with Claude, and trades
+// where the forecast and the price disagree by more than fees and a margin.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"kalshi-claude-bot/internal/bot"
+	"kalshi-claude-bot/internal/config"
+	"kalshi-claude-bot/internal/forecaster"
+	"kalshi-claude-bot/internal/kalshi"
+	"kalshi-claude-bot/internal/store"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	envFile := flag.String("env", ".env", "file of KEY=VALUE settings to load; variables already set in the environment win")
+	once := flag.Bool("once", false, "run a single cycle and exit")
+	flag.Parse()
+
+	if err := config.LoadDotEnv(*envFile); err != nil {
+		return fmt.Errorf("load %s: %w", *envFile, err)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("invalid configuration:\n%w", err)
+	}
+	logger := newLogger(cfg)
+	slog.SetDefault(logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var signer *kalshi.Signer
+	if cfg.HasKalshiCredentials() {
+		if signer, err = kalshi.LoadSigner(cfg.KalshiKeyID, cfg.KalshiPrivateKeyPath); err != nil {
+			return err
+		}
+	}
+	client, err := kalshi.NewClient(cfg.KalshiBaseURL, signer, kalshi.WithLogger(logger))
+	if err != nil {
+		return err
+	}
+
+	st, err := store.Open(ctx, cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	fc := forecaster.NewClaude(forecaster.ClaudeConfig{
+		APIKey:      cfg.AnthropicAPIKey,
+		Model:       cfg.ClaudeModel,
+		Effort:      cfg.ClaudeEffort,
+		WebSearch:   cfg.ClaudeWebSearch,
+		MaxSearches: cfg.ClaudeMaxSearches,
+	})
+
+	logStartup(logger, cfg, client)
+	b := bot.New(cfg, client, fc, st, logger)
+	if err := b.Preflight(ctx); err != nil {
+		return err
+	}
+
+	if *once {
+		err = b.RunCycle(ctx)
+	} else {
+		err = b.Run(ctx)
+	}
+	if errors.Is(err, context.Canceled) {
+		err = nil
+	}
+	if ctx.Err() != nil {
+		logger.Info("shutdown signal received; stopped")
+	}
+	return err
+}
+
+func newLogger(cfg config.Config) *slog.Logger {
+	opts := &slog.HandlerOptions{Level: cfg.LogLevel}
+	if cfg.LogFormat == "json" {
+		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+}
+
+func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
+	env := "production"
+	if client.IsDemo() {
+		env = "demo"
+	}
+	attrs := []any{
+		"kalshi_env", env, "kalshi_base_url", cfg.KalshiBaseURL, "model", cfg.ClaudeModel,
+		"web_search", cfg.ClaudeWebSearch, "bankroll_usd", cfg.BankrollUSD, "min_edge", cfg.MinEdge,
+		"kelly_fraction", cfg.KellyFraction, "max_bet_pct", cfg.MaxBetPct,
+		"max_daily_loss_usd", cfg.MaxDailyLossUSD, "poll_interval", cfg.PollInterval, "db", cfg.DBPath,
+	}
+	switch {
+	case cfg.DryRun:
+		logger.Info("starting in DRY RUN mode: orders are logged, never sent", attrs...)
+	case env == "production":
+		logger.Warn("starting in LIVE mode on PRODUCTION: real orders will be placed with real money", attrs...)
+	default:
+		logger.Info("starting in LIVE mode on the demo exchange", attrs...)
+	}
+}

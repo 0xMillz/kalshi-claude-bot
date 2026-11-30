@@ -1,0 +1,810 @@
+// Package bot runs the trading loop: scan markets, forecast the promising
+// ones, and place orders where the forecast disagrees with the price by more
+// than fees and the configured margin.
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"sort"
+	"strconv"
+	"time"
+
+	"kalshi-claude-bot/internal/config"
+	"kalshi-claude-bot/internal/forecaster"
+	"kalshi-claude-bot/internal/kalshi"
+	"kalshi-claude-bot/internal/store"
+	"kalshi-claude-bot/internal/strategy"
+)
+
+const (
+	orderbookDepth = 5
+	// failedForecastTTL keeps a market the model could not forecast from
+	// being retried on every poll.
+	failedForecastTTL = time.Hour
+	minForecastTTL    = 15 * time.Minute
+	metadataTTL       = 6 * time.Hour
+	orderTimeout      = 20 * time.Second
+	// Kalshi's order reads lag writes, so an order is not declared missing
+	// until it has had time to appear.
+	reconcileMinAge  = 30 * time.Second
+	reconcileGiveUp  = 10 * time.Minute
+	reconcilePageLen = 200
+)
+
+type Bot struct {
+	cfg        config.Config
+	client     *kalshi.Client
+	forecaster forecaster.Forecaster
+	store      *store.Store
+	params     strategy.Params
+	log        *slog.Logger
+	now        func() time.Time
+
+	events map[string]cached[kalshi.Event]
+	series map[string]cached[kalshi.Series]
+}
+
+type cached[T any] struct {
+	value     T
+	fetchedAt time.Time
+}
+
+func New(cfg config.Config, client *kalshi.Client, fc forecaster.Forecaster, st *store.Store, logger *slog.Logger) *Bot {
+	return &Bot{
+		cfg:        cfg,
+		client:     client,
+		forecaster: fc,
+		store:      st,
+		params: strategy.Params{
+			MinEdge:         cfg.MinEdge,
+			MaxEdge:         cfg.MaxEdge,
+			KellyFraction:   cfg.KellyFraction,
+			MaxBetPct:       cfg.MaxBetPct,
+			MaxSpread:       cfg.MaxSpread,
+			MinTimeToExpiry: cfg.MinTimeToExpiry,
+			MaxTimeToExpiry: cfg.MaxTimeToExpiry,
+			MinVolume24h:    cfg.MinVolume24h,
+			MediumRiskScale: 0.5,
+		},
+		log:    logger,
+		now:    time.Now,
+		events: make(map[string]cached[kalshi.Event]),
+		series: make(map[string]cached[kalshi.Series]),
+	}
+}
+
+// SetClock replaces the bot's time source, for tests.
+func (b *Bot) SetClock(now func() time.Time) { b.now = now }
+
+// Preflight verifies the Kalshi credentials before the first cycle. Live
+// trading cannot start without them; a dry run only warns.
+func (b *Bot) Preflight(ctx context.Context) error {
+	if !b.client.Authenticated() {
+		b.log.Info("no Kalshi credentials configured; using public market data only")
+		return nil
+	}
+	bal, err := b.client.GetBalance(ctx)
+	if err != nil {
+		if b.cfg.DryRun {
+			b.log.Warn("Kalshi credential check failed; continuing because this is a dry run", "error", err)
+			return nil
+		}
+		return fmt.Errorf("kalshi credential check: %w", err)
+	}
+	b.log.Info("Kalshi credentials verified",
+		"balance_usd", cents(bal.Balance), "portfolio_value_usd", cents(bal.PortfolioValue))
+	return nil
+}
+
+// Run executes cycles until ctx is cancelled. A failed cycle is logged and
+// the loop continues at the next interval.
+func (b *Bot) Run(ctx context.Context) error {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+		}
+		started := time.Now()
+		if err := b.RunCycle(ctx); err != nil && ctx.Err() == nil {
+			b.log.Error("cycle failed", "error", err)
+		}
+		timer.Reset(max(b.cfg.PollInterval-time.Since(started), 0))
+	}
+}
+
+// account is the bot's view of what it can spend and what it already holds.
+// It is updated in place as orders are placed within a cycle.
+type account struct {
+	bankroll    float64
+	cash        float64
+	exposure    float64
+	heldTickers map[string]bool
+	heldEvents  map[string]bool
+	cooldown    map[string]bool
+}
+
+func (a *account) exposureBudget(maxPct float64) float64 {
+	return a.bankroll*maxPct - a.exposure
+}
+
+func (a *account) hold(ticker, eventTicker string) {
+	a.heldTickers[ticker] = true
+	if eventTicker != "" {
+		a.heldEvents[eventTicker] = true
+	}
+}
+
+type cycleStats struct {
+	scanned, candidates, cacheHits, forecasts, forecastErrors, orders int
+}
+
+// RunCycle performs one scan-forecast-trade pass.
+func (b *Bot) RunCycle(ctx context.Context) error {
+	started := b.now()
+	now := started.UTC()
+
+	if !b.cfg.DryRun {
+		b.reconcileOrders(ctx, now)
+	}
+	acct, halted, err := b.loadAccount(ctx, now)
+	if err != nil {
+		return fmt.Errorf("load account: %w", err)
+	}
+	if halted {
+		b.log.Warn("daily loss circuit breaker is tripped; no new orders until the next UTC day",
+			"max_daily_loss_usd", b.cfg.MaxDailyLossUSD)
+		return nil
+	}
+
+	markets, err := b.scan(ctx)
+	if err != nil {
+		return fmt.Errorf("scan markets: %w", err)
+	}
+	candidates, skipped := b.selectCandidates(markets, acct, now)
+	stats := cycleStats{scanned: len(markets), candidates: len(candidates)}
+	b.log.Debug("markets filtered", "skipped_by_reason", skipped)
+
+	forecastsLeft, err := b.forecastBudget(ctx, now)
+	if err != nil {
+		return err
+	}
+	perEvent := make(map[string]int)
+
+	for _, m := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if math.Min(acct.cash, acct.exposureBudget(b.cfg.MaxTotalExposurePct)) <= 0 {
+			b.log.Info("no cash or exposure budget left for new positions; ending cycle early",
+				"cash_usd", round2(acct.cash), "exposure_usd", round2(acct.exposure))
+			break
+		}
+		// An order placed earlier in this cycle can put its whole event off limits.
+		if acct.heldEvents[m.EventTicker] {
+			continue
+		}
+
+		rec, fresh, err := b.cachedForecast(ctx, m, now)
+		if err != nil {
+			return err
+		}
+		if fresh {
+			stats.cacheHits++
+		} else {
+			if forecastsLeft <= 0 || perEvent[m.EventTicker] >= b.cfg.MaxForecastsPerEvent {
+				continue
+			}
+			var called bool
+			rec, called, err = b.evaluate(ctx, m, now)
+			if called {
+				forecastsLeft--
+				perEvent[m.EventTicker]++
+				stats.forecasts++
+			}
+			if err != nil {
+				switch {
+				case ctx.Err() != nil:
+					return ctx.Err()
+				case errors.Is(err, forecaster.ErrMisconfigured):
+					return err
+				case errors.Is(err, forecaster.ErrUnavailable):
+					// The API is struggling; stop spending requests on it
+					// this cycle and trade on cached forecasts only.
+					forecastsLeft = 0
+				}
+				stats.forecastErrors++
+				b.log.Warn("forecast failed", "ticker", m.Ticker, "error", err)
+				continue
+			}
+		}
+		if rec.Error != "" {
+			continue
+		}
+		if b.consider(ctx, m, rec, acct, now) {
+			stats.orders++
+		}
+	}
+
+	b.log.Info("cycle complete",
+		"markets_scanned", stats.scanned, "candidates", stats.candidates,
+		"cached_forecasts", stats.cacheHits, "new_forecasts", stats.forecasts,
+		"forecast_errors", stats.forecastErrors, "orders", stats.orders,
+		"dry_run", b.cfg.DryRun, "duration", b.now().Sub(started).Round(time.Millisecond))
+	return nil
+}
+
+func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, error) {
+	acct := &account{
+		heldTickers: make(map[string]bool),
+		heldEvents:  make(map[string]bool),
+		cooldown:    make(map[string]bool),
+	}
+	if b.cfg.OrderCooldown > 0 {
+		recent, err := b.store.OrdersSince(ctx, now.Add(-b.cfg.OrderCooldown), b.cfg.DryRun)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, o := range recent {
+			acct.cooldown[o.Ticker] = true
+		}
+	}
+
+	if b.cfg.DryRun {
+		paper, err := b.store.OpenPaperOrders(ctx, now)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, o := range paper {
+			acct.hold(o.Ticker, o.EventTicker)
+			acct.exposure += o.CostUSD + o.FeeUSD
+		}
+		acct.bankroll = b.cfg.BankrollUSD
+		acct.cash = acct.bankroll - acct.exposure
+		return acct, false, nil
+	}
+
+	bal, err := b.client.GetBalance(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	day, err := b.store.ObserveEquity(ctx, now.Format(time.DateOnly), bal.EquityCents())
+	if err != nil {
+		return nil, false, err
+	}
+	loss := cents(day.LossCents())
+	if !day.Halted() && loss >= b.cfg.MaxDailyLossUSD {
+		if err := b.store.HaltDay(ctx, day.Day, now); err != nil {
+			return nil, false, err
+		}
+		b.log.Error("daily loss limit reached; halting new orders",
+			"loss_usd", loss, "max_daily_loss_usd", b.cfg.MaxDailyLossUSD,
+			"start_equity_usd", cents(day.StartCents), "equity_usd", cents(day.LastCents))
+		return acct, true, nil
+	}
+	if day.Halted() {
+		return acct, true, nil
+	}
+
+	positions, err := b.client.GetOpenPositions(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, p := range positions.Markets {
+		if p.Position != 0 {
+			acct.heldTickers[p.Ticker] = true
+			acct.exposure += float64(p.MarketExposure)
+		}
+	}
+	for _, e := range positions.Events {
+		if e.EventExposure > 0 {
+			acct.heldEvents[e.EventTicker] = true
+		}
+	}
+	// An order whose outcome is still unknown may be a position already.
+	unresolved, err := b.store.UnresolvedOrders(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, o := range unresolved {
+		acct.hold(o.Ticker, o.EventTicker)
+		acct.exposure += o.Price * float64(o.Contracts)
+	}
+
+	acct.bankroll = math.Min(b.cfg.BankrollUSD, cents(bal.EquityCents()))
+	acct.cash = cents(bal.Balance)
+	b.log.Debug("account loaded", "bankroll_usd", round2(acct.bankroll), "cash_usd", round2(acct.cash),
+		"exposure_usd", round2(acct.exposure), "day_pnl_usd", -loss)
+	return acct, false, nil
+}
+
+func (b *Bot) scan(ctx context.Context) ([]kalshi.Market, error) {
+	params := kalshi.ListMarketsParams{Status: "open", ExcludeMultivariate: true}
+	if len(b.cfg.SeriesTickers) == 0 {
+		markets, truncated, err := b.client.AllMarkets(ctx, params, b.cfg.MaxMarketsPerScan)
+		if truncated {
+			b.log.Warn("market scan hit MAX_MARKETS_PER_SCAN; older markets were not considered. Set SERIES_TICKERS to focus the scan",
+				"limit", b.cfg.MaxMarketsPerScan)
+		}
+		return markets, err
+	}
+	var all []kalshi.Market
+	for _, s := range b.cfg.SeriesTickers {
+		remaining := b.cfg.MaxMarketsPerScan - len(all)
+		if remaining <= 0 {
+			break
+		}
+		params.SeriesTicker = s
+		markets, _, err := b.client.AllMarkets(ctx, params, remaining)
+		if err != nil {
+			return nil, fmt.Errorf("series %s: %w", s, err)
+		}
+		all = append(all, markets...)
+	}
+	return all, nil
+}
+
+// expiry is the earliest time a market is expected to resolve. Markets that
+// can close early often report a close time days after the actual event.
+func expiry(m kalshi.Market) time.Time {
+	t := m.CloseTime.Time
+	if e := m.ExpectedExpirationTime.Time; !e.IsZero() && (t.IsZero() || e.Before(t)) {
+		t = e
+	}
+	return t
+}
+
+func yesMid(m kalshi.Market) float64 { return (m.YesBid.Float() + m.YesAsk.Float()) / 2 }
+
+// selectCandidates drops markets the bot cannot or should not trade and
+// orders the rest by 24h volume, so a limited forecast budget goes to the
+// most liquid markets first.
+func (b *Bot) selectCandidates(markets []kalshi.Market, acct *account, now time.Time) ([]kalshi.Market, map[string]int) {
+	skipped := make(map[string]int)
+	var out []kalshi.Market
+	for _, m := range markets {
+		var reason string
+		switch {
+		case acct.heldTickers[m.Ticker]:
+			reason = "already_held"
+		case acct.heldEvents[m.EventTicker]:
+			reason = "event_already_held"
+		case acct.cooldown[m.Ticker]:
+			reason = "order_cooldown"
+		default:
+			reason = b.params.Prefilter(strategy.MarketSnapshot{
+				Binary:    m.MarketType == kalshi.MarketTypeBinary,
+				Active:    m.Status == kalshi.MarketStatusActive,
+				ExpiresAt: expiry(m),
+				YesBid:    m.YesBid.Float(),
+				YesAsk:    m.YesAsk.Float(),
+				Volume24h: m.Volume24h.Float(),
+			}, now)
+		}
+		if reason != "" {
+			skipped[reason]++
+			continue
+		}
+		out = append(out, m)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Volume24h > out[j].Volume24h })
+	return out, skipped
+}
+
+func (b *Bot) forecastBudget(ctx context.Context, now time.Time) (int, error) {
+	dayStart := now.Truncate(24 * time.Hour)
+	used, err := b.store.CountModelCallsSince(ctx, dayStart)
+	if err != nil {
+		return 0, err
+	}
+	left := min(b.cfg.MaxForecastsPerCycle, b.cfg.MaxForecastsPerDay-used)
+	if left <= 0 {
+		b.log.Info("daily forecast budget is spent; trading on cached forecasts only",
+			"used_today", used, "max_per_day", b.cfg.MaxForecastsPerDay)
+		return 0, nil
+	}
+	return left, nil
+}
+
+// cachedForecast returns the latest stored evaluation and whether it can
+// still be used. A forecast expires after the re-evaluation interval, sooner
+// when the market is near expiry, and immediately if the price has moved
+// enough to suggest the market has learned something the forecast has not.
+func (b *Bot) cachedForecast(ctx context.Context, m kalshi.Market, now time.Time) (store.ForecastRecord, bool, error) {
+	rec, found, err := b.store.LatestForecast(ctx, m.Ticker)
+	if err != nil || !found {
+		return rec, false, err
+	}
+	age := now.Sub(rec.EvaluatedAt)
+	if rec.Error != "" {
+		return rec, age < min(failedForecastTTL, b.cfg.ReevalInterval), nil
+	}
+	ttl := b.cfg.ReevalInterval
+	if nearExpiry := expiry(m).Sub(rec.EvaluatedAt) / 4; nearExpiry < ttl {
+		ttl = max(nearExpiry, minForecastTTL)
+	}
+	if age >= ttl {
+		return rec, false, nil
+	}
+	if b.cfg.StalePriceMove > 0 && math.Abs(yesMid(m)-rec.YesMid) > b.cfg.StalePriceMove {
+		b.log.Debug("price moved since forecast; re-evaluating", "ticker", m.Ticker,
+			"mid_then", rec.YesMid, "mid_now", yesMid(m))
+		return rec, false, nil
+	}
+	return rec, true, nil
+}
+
+type marketMeta struct {
+	event   kalshi.Event
+	series  kalshi.Series
+	feeType string
+	feeRate float64
+}
+
+func (b *Bot) metadata(ctx context.Context, m kalshi.Market, now time.Time) (marketMeta, error) {
+	ev, ok := b.events[m.EventTicker]
+	if !ok || now.Sub(ev.fetchedAt) > metadataTTL {
+		event, err := b.client.GetEvent(ctx, m.EventTicker)
+		if err != nil {
+			return marketMeta{}, fmt.Errorf("get event %s: %w", m.EventTicker, err)
+		}
+		ev = cached[kalshi.Event]{event, now}
+		b.events[m.EventTicker] = ev
+	}
+	se, ok := b.series[ev.value.SeriesTicker]
+	if !ok || now.Sub(se.fetchedAt) > metadataTTL {
+		series, err := b.client.GetSeries(ctx, ev.value.SeriesTicker)
+		if err != nil {
+			return marketMeta{}, fmt.Errorf("get series %s: %w", ev.value.SeriesTicker, err)
+		}
+		se = cached[kalshi.Series]{series, now}
+		b.series[ev.value.SeriesTicker] = se
+	}
+
+	meta := marketMeta{event: ev.value, series: se.value, feeType: se.value.FeeType}
+	multiplier := se.value.FeeMultiplier
+	if ev.value.FeeTypeOverride != "" {
+		meta.feeType = ev.value.FeeTypeOverride
+		if ev.value.FeeMultiplierOverride != nil {
+			multiplier = *ev.value.FeeMultiplierOverride
+		}
+	}
+	// A missing multiplier is treated as the standard fee rather than as free
+	// trading; overestimating fees only makes the bot more selective.
+	if multiplier <= 0 {
+		multiplier = 1
+	}
+	meta.feeRate = b.cfg.TakerFeeRate * multiplier
+	return meta, nil
+}
+
+func marketContext(m kalshi.Market, meta marketMeta) forecaster.MarketContext {
+	sources := meta.event.SettlementSources
+	if len(sources) == 0 {
+		sources = meta.series.SettlementSources
+	}
+	var names []string
+	for _, s := range sources {
+		switch {
+		case s.Name != "" && s.URL != "":
+			names = append(names, s.Name+" ("+s.URL+")")
+		case s.Name != "":
+			names = append(names, s.Name)
+		case s.URL != "":
+			names = append(names, s.URL)
+		}
+	}
+	return forecaster.MarketContext{
+		Ticker:              m.Ticker,
+		SeriesTitle:         meta.series.Title,
+		Category:            meta.series.Category,
+		EventTitle:          meta.event.Title,
+		EventSubtitle:       meta.event.SubTitle,
+		Title:               m.Title,
+		Subtitle:            m.Subtitle,
+		YesSubTitle:         m.YesSubTitle,
+		RulesPrimary:        m.RulesPrimary,
+		RulesSecondary:      m.RulesSecondary,
+		CloseTime:           m.CloseTime.Time,
+		ExpectedExpiration:  m.ExpectedExpirationTime.Time,
+		LatestExpiration:    m.LatestExpirationTime.Time,
+		CanCloseEarly:       m.CanCloseEarly,
+		EarlyCloseCondition: m.EarlyCloseCondition,
+		SettlementSources:   names,
+	}
+}
+
+// evaluate asks the model for a fresh forecast and stores the result,
+// including failures. called reports whether the model was actually invoked,
+// which is what the forecast budget counts.
+func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec store.ForecastRecord, called bool, err error) {
+	meta, err := b.metadata(ctx, m, now)
+	if err != nil {
+		return rec, false, err
+	}
+	rec = store.ForecastRecord{
+		Ticker:      m.Ticker,
+		EventTicker: m.EventTicker,
+		FeeRate:     meta.feeRate,
+		YesMid:      yesMid(m),
+		EvaluatedAt: now,
+	}
+	if meta.feeType == kalshi.FeeTypeFlat {
+		// The flat fee schedule is not modelled, so edge cannot be computed.
+		rec.Error = "unsupported fee type: " + meta.feeType
+		return rec, false, b.store.SaveForecast(ctx, rec)
+	}
+
+	fc, ferr := b.forecaster.Forecast(ctx, marketContext(m, meta))
+	if ferr != nil {
+		if ctx.Err() != nil {
+			return rec, true, ctx.Err()
+		}
+		// Only failures that are about this market are cached. An API outage
+		// or a bad key would otherwise blacklist every market it touched.
+		if errors.Is(ferr, forecaster.ErrMisconfigured) || errors.Is(ferr, forecaster.ErrUnavailable) {
+			return rec, true, ferr
+		}
+		rec.Model = b.cfg.ClaudeModel
+		rec.Error = ferr.Error()
+		if err := b.store.SaveForecast(ctx, rec); err != nil {
+			return rec, true, err
+		}
+		return rec, true, ferr
+	}
+
+	rec.Model = fc.Model
+	rec.Probability = fc.Probability
+	rec.SettlementRisk = string(fc.SettlementRisk)
+	rec.Confidence = string(fc.Confidence)
+	rec.Reasoning = fc.Reasoning
+	rec.InputTokens, rec.OutputTokens, rec.WebSearches = fc.InputTokens, fc.OutputTokens, fc.WebSearches
+	if err := b.store.SaveForecast(ctx, rec); err != nil {
+		return rec, true, err
+	}
+	b.log.Info("forecast",
+		"ticker", m.Ticker, "probability", rec.Probability, "settlement_risk", rec.SettlementRisk,
+		"confidence", rec.Confidence, "reasoning", rec.Reasoning, "model", rec.Model,
+		"input_tokens", rec.InputTokens, "output_tokens", rec.OutputTokens, "web_searches", rec.WebSearches)
+	return rec, true, nil
+}
+
+func listingQuote(m kalshi.Market) strategy.Quote {
+	return strategy.Quote{
+		YesAsk:     m.YesAsk.Float(),
+		YesAskSize: m.YesAskSize.Whole(),
+		NoAsk:      m.NoAsk.Float(),
+		// Buying NO lifts the resting YES bids.
+		NoAskSize: m.YesBidSize.Whole(),
+	}
+}
+
+func bookQuote(ob kalshi.Orderbook) (q strategy.Quote, yesAsk, noAsk kalshi.Level) {
+	if l, ok := ob.BestYesAsk(); ok {
+		yesAsk = l
+		q.YesAsk, q.YesAskSize = l.Price.Float(), l.Size.Whole()
+	}
+	if l, ok := ob.BestNoAsk(); ok {
+		noAsk = l
+		q.NoAsk, q.NoAskSize = l.Price.Float(), l.Size.Whole()
+	}
+	return q, yesAsk, noAsk
+}
+
+// consider decides whether to trade a market given its forecast, and places
+// the order if so. It reports whether an order was recorded.
+func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastRecord, acct *account, now time.Time) bool {
+	in := strategy.Input{
+		Probability:    rec.Probability,
+		HighRisk:       rec.SettlementRisk == string(forecaster.High),
+		MediumRisk:     rec.SettlementRisk == string(forecaster.Medium),
+		LowConfidence:  rec.Confidence == string(forecaster.Low),
+		FeeRate:        rec.FeeRate,
+		Bankroll:       acct.bankroll,
+		AvailableCash:  acct.cash,
+		ExposureBudget: acct.exposureBudget(b.cfg.MaxTotalExposurePct),
+	}
+
+	// The listing quote can lag by seconds but costs nothing, so it screens
+	// out the common no-edge case before an orderbook request is spent.
+	in.Quote = listingQuote(m)
+	if d := b.params.Decide(in); !d.Trade {
+		b.log.Debug("no trade", "ticker", m.Ticker, "reason", d.Reason, "probability", rec.Probability)
+		return false
+	}
+
+	ob, err := b.client.GetOrderbook(ctx, m.Ticker, orderbookDepth)
+	if err != nil {
+		b.log.Warn("orderbook unavailable; skipping market", "ticker", m.Ticker, "error", err)
+		return false
+	}
+	quote, yesAsk, noAsk := bookQuote(ob)
+	in.Quote = quote
+	d := b.params.Decide(in)
+	if !d.Trade {
+		b.log.Info("no trade after checking the live orderbook", "ticker", m.Ticker, "reason", d.Reason,
+			"probability", rec.Probability, "yes_ask", quote.YesAsk, "no_ask", quote.NoAsk)
+		return false
+	}
+	price := yesAsk.Price
+	if d.Side == strategy.No {
+		price = noAsk.Price
+	}
+	return b.execute(ctx, m, rec, d, price, acct, now)
+}
+
+func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRecord, d strategy.Decision, price kalshi.Price, acct *account, now time.Time) bool {
+	order := kalshi.BuyOrder{
+		Ticker:    m.Ticker,
+		Side:      kalshi.Side(d.Side),
+		Price:     price,
+		Contracts: d.Contracts,
+		// Keyed on the forecast that justified the trade: one forecast can
+		// produce at most one order per side, however often it is retried.
+		ClientOrderID: kalshi.ClientOrderID(m.Ticker, string(d.Side), strconv.FormatInt(rec.EvaluatedAt.Unix(), 10)),
+	}
+	record := store.OrderRecord{
+		ClientOrderID: order.ClientOrderID,
+		Ticker:        m.Ticker,
+		EventTicker:   m.EventTicker,
+		Side:          string(d.Side),
+		Price:         price.Float(),
+		Contracts:     d.Contracts,
+		Status:        store.OrderPending,
+		DryRun:        b.cfg.DryRun,
+		Probability:   rec.Probability,
+		NetEdge:       d.NetEdge,
+		ClosesAt:      expiry(m),
+		CreatedAt:     now,
+	}
+	attrs := []any{
+		"ticker", m.Ticker, "side", d.Side, "contracts", d.Contracts, "limit_price", price.String(),
+		"cost_usd", round2(d.Cost()), "fee_usd", d.Fee, "probability_yes", rec.Probability,
+		"net_edge", round4(d.NetEdge), "kelly_full", round4(d.KellyFull), "stake_fraction", round4(d.StakeFraction),
+		"client_order_id", order.ClientOrderID,
+	}
+
+	if b.cfg.DryRun {
+		record.Status = store.OrderDryRun
+		record.Filled = float64(d.Contracts)
+		record.CostUSD = float64(d.Contracts) * d.Price
+		record.FeeUSD = d.Fee
+		if err := b.store.InsertOrder(ctx, record); err != nil {
+			b.logInsertError(err, order.ClientOrderID)
+			return false
+		}
+		b.log.Info("DRY RUN: would place order", attrs...)
+		acct.hold(m.Ticker, m.EventTicker)
+		acct.cash -= d.Cost()
+		acct.exposure += d.Cost()
+		return true
+	}
+
+	if err := b.store.InsertOrder(ctx, record); err != nil {
+		b.logInsertError(err, order.ClientOrderID)
+		return false
+	}
+	// Whatever the outcome, this market and event are off limits for the rest
+	// of the cycle.
+	acct.hold(m.Ticker, m.EventTicker)
+
+	// Shutdown must not abandon an order mid-flight: the request is allowed
+	// to finish so its outcome can be recorded.
+	orderCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orderTimeout)
+	defer cancel()
+	res, err := b.client.PlaceBuyOrder(orderCtx, order)
+
+	update := store.OrderUpdate{ClientOrderID: order.ClientOrderID, At: b.now().UTC()}
+	switch {
+	case errors.Is(err, kalshi.ErrOutcomeUnknown):
+		update.Status, update.Error = store.OrderUnknown, err.Error()
+		acct.exposure += d.Cost()
+		b.log.Error("order outcome unknown; it will be reconciled on the next cycle", append(attrs, "error", err)...)
+	case err != nil:
+		update.Status, update.Error = store.OrderRejected, err.Error()
+		b.log.Warn("order rejected", append(attrs, "error", err)...)
+	default:
+		filled := res.FillCount.Float()
+		fillPrice := float64(res.AverageFillPrice)
+		if d.Side == strategy.No && fillPrice > 0 {
+			// Fills are reported at the YES price.
+			fillPrice = 1 - fillPrice
+		}
+		if fillPrice <= 0 {
+			fillPrice = price.Float()
+		}
+		update.OrderID = res.OrderID
+		update.Filled = filled
+		update.CostUSD = filled * fillPrice
+		update.FeeUSD = filled * float64(res.AverageFeePaid)
+		update.Status = fillStatus(filled, d.Contracts)
+		acct.cash -= update.CostUSD + update.FeeUSD
+		acct.exposure += update.CostUSD
+		b.log.Info("order placed", append(attrs, "order_id", res.OrderID, "status", update.Status,
+			"filled", filled, "fill_cost_usd", round2(update.CostUSD), "fill_fee_usd", round4(update.FeeUSD))...)
+	}
+	if uerr := b.store.UpdateOrder(ctx, update); uerr != nil {
+		b.log.Error("failed to record order outcome", "client_order_id", order.ClientOrderID, "error", uerr)
+	}
+	return true
+}
+
+func (b *Bot) logInsertError(err error, clientOrderID string) {
+	if errors.Is(err, store.ErrDuplicateOrder) {
+		b.log.Debug("order already recorded for this forecast; not resubmitting", "client_order_id", clientOrderID)
+		return
+	}
+	b.log.Error("failed to record order; not submitting", "client_order_id", clientOrderID, "error", err)
+}
+
+func fillStatus(filled float64, requested int64) store.OrderStatus {
+	switch {
+	case filled <= 0:
+		return store.OrderUnfilled
+	case filled < float64(requested):
+		return store.OrderPartiallyFilled
+	default:
+		return store.OrderFilled
+	}
+}
+
+// reconcileOrders resolves orders whose outcome was never confirmed by
+// reading them back from the exchange. Failures here are logged and retried
+// next cycle; unresolved orders keep blocking their market in the meantime.
+func (b *Bot) reconcileOrders(ctx context.Context, now time.Time) {
+	unresolved, err := b.store.UnresolvedOrders(ctx)
+	if err != nil {
+		b.log.Error("failed to load unresolved orders", "error", err)
+		return
+	}
+	for _, o := range unresolved {
+		age := now.Sub(o.CreatedAt)
+		if age < reconcileMinAge {
+			continue
+		}
+		orders, err := b.client.GetOrders(ctx, o.Ticker, reconcilePageLen)
+		if err != nil {
+			b.log.Warn("failed to reconcile order", "client_order_id", o.ClientOrderID, "ticker", o.Ticker, "error", err)
+			continue
+		}
+		update := store.OrderUpdate{ClientOrderID: o.ClientOrderID, At: now}
+		found := false
+		for _, remote := range orders {
+			if remote.ClientOrderID != o.ClientOrderID {
+				continue
+			}
+			found = true
+			update.OrderID = remote.OrderID
+			update.Filled = remote.FillCount.Float()
+			update.CostUSD = float64(remote.TakerFillCost + remote.MakerFillCost)
+			update.FeeUSD = float64(remote.TakerFees + remote.MakerFees)
+			update.Status = fillStatus(update.Filled, o.Contracts)
+			break
+		}
+		if !found {
+			if age < reconcileGiveUp {
+				continue
+			}
+			update.Status = store.OrderNotFound
+			update.Error = "order never appeared on the exchange"
+		}
+		if err := b.store.UpdateOrder(ctx, update); err != nil {
+			b.log.Error("failed to record reconciled order", "client_order_id", o.ClientOrderID, "error", err)
+			continue
+		}
+		b.log.Info("order reconciled", "client_order_id", o.ClientOrderID, "ticker", o.Ticker,
+			"status", update.Status, "filled", update.Filled)
+	}
+}
+
+func cents(c int64) float64 { return float64(c) / 100 }
+
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
+
+func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
