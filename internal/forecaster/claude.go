@@ -2,8 +2,10 @@ package forecaster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -119,6 +121,11 @@ func (c *Claude) tools() []anthropic.ToolUnionParam {
 		tools = append(tools, anthropic.ToolUnionParam{OfWebSearchTool20260209: &anthropic.WebSearchTool20260209Param{
 			MaxUses:        anthropic.Int(int64(c.maxSearches)),
 			BlockedDomains: marketOddsDomains,
+			// By default this tool version is called from scripts the model
+			// writes to filter results. Those scripts crashed on the result
+			// format in most forecasts, and each crash used up one of the
+			// MaxUses searches.
+			AllowedCallers: []string{"direct"},
 		}})
 	}
 	return tools
@@ -144,9 +151,10 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 	}
 
 	var usage struct{ in, out, searches int64 }
+	var toolErrs []string
 	// A failed forecast is still billed for the turns that completed.
 	billed := func() Forecast {
-		return Forecast{Model: c.model, InputTokens: usage.in, OutputTokens: usage.out, WebSearches: usage.searches}
+		return Forecast{Model: c.model, InputTokens: usage.in, OutputTokens: usage.out, WebSearches: usage.searches, ToolErrors: toolErrs}
 	}
 	reminded := false
 	for range maxTurns {
@@ -157,6 +165,7 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 		usage.in += resp.Usage.InputTokens
 		usage.out += resp.Usage.OutputTokens
 		usage.searches += resp.Usage.ServerToolUse.WebSearchRequests
+		toolErrs = append(toolErrs, toolErrors(resp.Content)...)
 
 		for _, block := range resp.Content {
 			call, ok := block.AsAny().(anthropic.ToolUseBlock)
@@ -170,6 +179,7 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 			f.Model = c.model
 			f.EvaluatedAt = now
 			f.InputTokens, f.OutputTokens, f.WebSearches = usage.in, usage.out, usage.searches
+			f.ToolErrors = toolErrs
 			return f, nil
 		}
 
@@ -192,6 +202,59 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 		}
 	}
 	return billed(), fmt.Errorf("forecaster: no forecast after %d turns", maxTurns)
+}
+
+const maxToolErrorDetail = 200
+
+// toolErrors describes each server-tool result in a response that failed.
+// Results are read as generic JSON so that tool versions the SDK has no type
+// for are still covered.
+func toolErrors(content []anthropic.ContentBlockUnion) []string {
+	var out []string
+	for _, block := range content {
+		tool, isResult := strings.CutSuffix(block.Type, "_tool_result")
+		if !isResult {
+			continue
+		}
+		var result struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal([]byte(block.RawJSON()), &result) != nil {
+			continue
+		}
+		// A successful search carries a list here, which does not decode
+		// into an object and is skipped.
+		var body struct {
+			ErrorCode  string `json:"error_code"`
+			ReturnCode int    `json:"return_code"`
+			Stderr     string `json:"stderr"`
+		}
+		if json.Unmarshal(result.Content, &body) != nil {
+			continue
+		}
+		switch {
+		case body.ErrorCode != "":
+			out = append(out, tool+": "+body.ErrorCode)
+		case body.ReturnCode != 0:
+			msg := fmt.Sprintf("%s: exit %d", tool, body.ReturnCode)
+			if detail := lastLine(body.Stderr); detail != "" {
+				msg += ": " + detail
+			}
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
+// lastLine returns the final non-empty line of s, which for a Python
+// traceback is the exception itself.
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	line := strings.TrimSpace(lines[len(lines)-1])
+	if r := []rune(line); len(r) > maxToolErrorDetail {
+		line = string(r[:maxToolErrorDetail]) + "…"
+	}
+	return line
 }
 
 func describeAPIError(err error) error {

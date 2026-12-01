@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -238,6 +239,9 @@ func TestClaudeForecastRequestAndResult(t *testing.T) {
 	if search["type"] != "web_search_20260209" || search["max_uses"] != float64(4) {
 		t.Errorf("web search tool = %v", search)
 	}
+	if callers, _ := json.Marshal(search["allowed_callers"]); string(callers) != `["direct"]` {
+		t.Errorf("web search allowed_callers = %s, want direct calls only", callers)
+	}
 	blocked, _ := json.Marshal(search["blocked_domains"])
 	if !strings.Contains(string(blocked), "kalshi.com") || !strings.Contains(string(blocked), "polymarket.com") {
 		t.Errorf("prediction-market sites are not blocked from search: %s", blocked)
@@ -346,4 +350,23 @@ func TestClaudeForecastErrors(t *testing.T) {
 			t.Errorf("err = %v, want ErrUnavailable", err)
 		}
 	})
+}
+
+func TestClaudeForecastReportsToolErrors(t *testing.T) {
+	searchErr := `{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","caller":{"type":"direct"},"content":{"type":"web_search_tool_result_error","error_code":"too_many_requests"}}`
+	searchOK := `{"type":"web_search_tool_result","tool_use_id":"srvtoolu_2","caller":{"type":"direct"},"content":[{"type":"web_search_result","title":"Forecast","url":"https://example.com","encrypted_content":"x","page_age":null}]}`
+	codeOK := `{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_3","content":{"type":"code_execution_result","return_code":0,"stdout":"ok","stderr":"","content":[]}}`
+	codeErr := `{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_4","content":{"type":"code_execution_result","return_code":1,"stdout":"","stderr":"Traceback (most recent call last):\n  File \"main.py\", line 3\nRuntimeError: search limit reached\n","content":[]}}`
+	c, _ := newTestClaude(t, true,
+		message("pause_turn", searchErr),
+		message("tool_use", searchOK+","+codeOK+","+codeErr+","+forecastCall))
+
+	f, err := c.Forecast(context.Background(), sampleMarket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"web_search: too_many_requests", "code_execution: exit 1: RuntimeError: search limit reached"}
+	if !slices.Equal(f.ToolErrors, want) {
+		t.Errorf("ToolErrors = %q, want %q", f.ToolErrors, want)
+	}
 }

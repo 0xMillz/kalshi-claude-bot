@@ -63,6 +63,10 @@ type Forecast struct {
 	InputTokens  int64
 	OutputTokens int64
 	WebSearches  int64
+	// ToolErrors are failures of the model's own tools (web search and the
+	// code it runs to filter results), which the API reports inside an
+	// otherwise successful response.
+	ToolErrors []string
 }
 
 type Forecaster interface {

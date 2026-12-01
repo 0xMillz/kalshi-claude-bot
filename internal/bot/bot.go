@@ -685,6 +685,9 @@ func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec
 	if b.cfg.Pricing.Known() {
 		attrs = append(attrs, "cost_usd", round4(b.cfg.Pricing.Cost(rec.InputTokens, rec.OutputTokens, rec.WebSearches)))
 	}
+	if len(fc.ToolErrors) > 0 {
+		attrs = append(attrs, "tool_errors", strings.Join(fc.ToolErrors, "; "))
+	}
 	b.log.Info("forecast", attrs...)
 	return rec, true, nil
 }
