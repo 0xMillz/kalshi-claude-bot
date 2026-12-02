@@ -195,10 +195,27 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 			reminded = true
 			params.Messages = append(params.Messages, resp.ToParam(),
 				anthropic.NewUserMessage(anthropic.NewTextBlock("Call submit_forecast now with your final forecast.")))
+		case anthropic.StopReasonToolUse:
+			// The model called a tool that was not offered. Saying so lets
+			// it recover instead of losing the searches already paid for.
+			var results []anthropic.ContentBlockParamUnion
+			for _, block := range resp.Content {
+				if block.Type == "tool_use" {
+					results = append(results, anthropic.NewToolResultBlock(block.ID,
+						"There is no tool named "+block.Name+". Use web_search to research and "+toolName+" to answer.", true))
+				}
+			}
+			if len(results) == 0 {
+				return billed(), fmt.Errorf("forecaster: response ended with stop_reason %q before a forecast was submitted (content: %s)",
+					resp.StopReason, describeContent(resp.Content))
+			}
+			toolErrs = append(toolErrs, "unknown tool call: "+describeContent(resp.Content))
+			params.Messages = append(params.Messages, resp.ToParam(), anthropic.NewUserMessage(results...))
 		case anthropic.StopReasonRefusal:
 			return billed(), fmt.Errorf("%w (category %q)", ErrRefused, resp.StopDetails.Category)
 		default:
-			return billed(), fmt.Errorf("forecaster: response ended with stop_reason %q before a forecast was submitted", resp.StopReason)
+			return billed(), fmt.Errorf("forecaster: response ended with stop_reason %q before a forecast was submitted (content: %s)",
+				resp.StopReason, describeContent(resp.Content))
 		}
 	}
 	return billed(), fmt.Errorf("forecaster: no forecast after %d turns", maxTurns)
@@ -255,6 +272,28 @@ func lastLine(s string) string {
 		line = string(r[:maxToolErrorDetail]) + "…"
 	}
 	return line
+}
+
+// describeContent lists a response's blocks by type, naming any tool called
+// and showing a client tool call's input, for errors about a response the
+// loop could not act on.
+func describeContent(content []anthropic.ContentBlockUnion) string {
+	parts := make([]string, 0, len(content))
+	for _, block := range content {
+		part := block.Type
+		switch block.Type {
+		case "server_tool_use":
+			part += "(" + block.Name + ")"
+		case "tool_use":
+			input := []rune(string(block.Input))
+			if len(input) > maxToolErrorDetail {
+				input = append(input[:maxToolErrorDetail], '…')
+			}
+			part += "(" + block.Name + " " + string(input) + ")"
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func describeAPIError(err error) error {

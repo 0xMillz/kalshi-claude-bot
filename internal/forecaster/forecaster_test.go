@@ -370,3 +370,25 @@ func TestClaudeForecastReportsToolErrors(t *testing.T) {
 		t.Errorf("ToolErrors = %q, want %q", f.ToolErrors, want)
 	}
 }
+
+func TestClaudeForecastRecoversFromUnknownToolCall(t *testing.T) {
+	stray := message("tool_use", `{"type":"tool_use","id":"toolu_9","name":"web_fetch","input":{"url":"https://example.com"}}`)
+
+	c, api := newTestClaude(t, true, stray, message("tool_use", forecastCall))
+	f, err := c.Forecast(context.Background(), sampleMarket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(api.requests[1]["messages"])
+	if !strings.Contains(string(raw), `"tool_use_id":"toolu_9"`) || !strings.Contains(string(raw), `"is_error":true`) {
+		t.Errorf("follow-up request does not answer the stray call with an error result: %s", raw)
+	}
+	if len(f.ToolErrors) != 1 || !strings.Contains(f.ToolErrors[0], "web_fetch") {
+		t.Errorf("ToolErrors = %q, want the stray call recorded", f.ToolErrors)
+	}
+
+	c, _ = newTestClaude(t, true, message("tool_use", `{"type":"text","text":"Searching."}`))
+	if _, err := c.Forecast(context.Background(), sampleMarket()); err == nil || !strings.Contains(err.Error(), "content: text") {
+		t.Errorf("error = %v, want one that lists the response content", err)
+	}
+}
