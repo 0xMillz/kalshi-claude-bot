@@ -338,3 +338,7 @@ A few things differ from older descriptions of the API, and the client follows t
 - The circuit breaker is per UTC day and resets at midnight UTC.
 - The live order path is covered by tests against a fake exchange built from Kalshi's published
   schema. Exercise it on the demo exchange before production.
+
+## License
+
+[MIT](LICENSE)
