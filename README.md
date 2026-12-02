@@ -341,4 +341,8 @@ A few things differ from older descriptions of the API, and the client follows t
 
 ## License
 
-[MIT](LICENSE)
+Copyright (C) 2026 0xMillz
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License, version 3, as published by the Free Software Foundation. It is
+distributed without any warranty. See [LICENSE](LICENSE) for the full text.
