@@ -61,6 +61,8 @@ type fakeKalshi struct {
 
 	orderBodies  []map[string]any
 	unsignedHits []string
+	// sportsEvents are served as belonging to a series in the Sports category.
+	sportsEvents map[string]bool
 }
 
 func (f *fakeKalshi) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -93,12 +95,18 @@ func (f *fakeKalshi) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(map[string]any{"orderbook_fp": map[string]any{"yes_dollars": []any{}, "no_dollars": []any{}}})
 	case strings.HasPrefix(path, "/events/"):
+		event, series := strings.TrimPrefix(path, "/events/"), "SER"
+		if f.sportsEvents[event] {
+			series = "SPORT"
+		}
 		reply(map[string]any{"event": map[string]any{
-			"event_ticker": strings.TrimPrefix(path, "/events/"), "series_ticker": "SER", "title": "The event",
+			"event_ticker": event, "series_ticker": series, "title": "The event",
 			"settlement_sources": []map[string]string{{"name": "Official source", "url": "https://example.test"}},
 		}})
 	case path == "/series/SER":
 		reply(map[string]any{"series": map[string]any{"ticker": "SER", "title": "The series", "category": "Test", "fee_type": "quadratic", "fee_multiplier": 1}})
+	case path == "/series/SPORT":
+		reply(map[string]any{"series": map[string]any{"ticker": "SPORT", "title": "The league", "category": "Sports", "fee_type": "quadratic", "fee_multiplier": 1}})
 	case path == "/portfolio/balance":
 		reply(map[string]any{"balance": f.balanceCents, "portfolio_value": 0})
 	case path == "/portfolio/positions":
@@ -668,5 +676,27 @@ func TestMonthlyBudgetPacesForecasts(t *testing.T) {
 	}
 	if len(usage) != 1 || usage[0].Calls != 2 || usage[0].InputTokens != 100_000 {
 		t.Errorf("usage = %+v", usage)
+	}
+}
+
+func TestExcludedCategoriesAreNotForecast(t *testing.T) {
+	cfg := testConfig(true)
+	cfg.ExcludeCategories = []string{"sports"}
+	h := newHarness(t, cfg, false)
+	var logs strings.Builder
+	h.bot.log = slog.New(slog.NewTextHandler(&logs, nil))
+	game, other := liquidMarket("GAME"), liquidMarket("RATES")
+	game.volume24h = "90000.00"
+	h.kalshi.markets = []fakeMarket{game, other}
+	h.kalshi.sportsEvents = map[string]bool{game.event: true}
+	h.fc.forecasts["GAME"] = forecast(0.46)
+	h.fc.forecasts["RATES"] = forecast(0.46)
+
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 1 || got[0] != "RATES" {
+		t.Errorf("forecaster calls = %v, want only RATES", got)
+	}
+	if !strings.Contains(logs.String(), "excluded_by_category=1") {
+		t.Errorf("cycle log does not count the excluded market:\n%s", logs.String())
 	}
 }

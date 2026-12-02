@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -147,6 +148,8 @@ type cycleStats struct {
 	scanned, candidates, cacheHits, forecasts, forecastErrors, orders int
 	// deferred counts candidates left unforecast because of budget pacing.
 	deferred int
+	// excluded counts candidates in a category listed in EXCLUDE_CATEGORIES.
+	excluded int
 	costUSD  float64
 }
 
@@ -204,6 +207,22 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 		if acct.heldEvents[m.EventTicker] {
 			continue
 		}
+		if len(b.cfg.ExcludeCategories) > 0 {
+			excluded, err := b.inExcludedCategory(ctx, m, now)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				// A market whose category is unknown is left alone rather
+				// than risk trading one the user ruled out.
+				b.log.Warn("could not look up market category; skipping", "ticker", m.Ticker, "error", err)
+				continue
+			}
+			if excluded {
+				stats.excluded++
+				continue
+			}
+		}
 
 		rec, fresh, err := b.cachedForecast(ctx, m, now)
 		if err != nil {
@@ -259,6 +278,9 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 		"markets_scanned", stats.scanned, "candidates", stats.candidates,
 		"cached_forecasts", stats.cacheHits, "new_forecasts", stats.forecasts,
 		"forecast_errors", stats.forecastErrors, "orders", stats.orders,
+	}
+	if len(b.cfg.ExcludeCategories) > 0 {
+		attrs = append(attrs, "excluded_by_category", stats.excluded)
 	}
 	if b.cfg.Pricing.Known() {
 		attrs = append(attrs, "model_cost_usd", round4(stats.costUSD))
@@ -590,6 +612,19 @@ func (b *Bot) metadata(ctx context.Context, m kalshi.Market, now time.Time) (mar
 	}
 	meta.feeRate = b.cfg.TakerFeeRate * multiplier
 	return meta, nil
+}
+
+// inExcludedCategory checks the market's series against EXCLUDE_CATEGORIES.
+// The market listing carries no category, so this costs an event and a series
+// lookup the first time each is seen.
+func (b *Bot) inExcludedCategory(ctx context.Context, m kalshi.Market, now time.Time) (bool, error) {
+	meta, err := b.metadata(ctx, m, now)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(b.cfg.ExcludeCategories, func(c string) bool {
+		return strings.EqualFold(c, meta.series.Category)
+	}), nil
 }
 
 func marketContext(m kalshi.Market, meta marketMeta) forecaster.MarketContext {

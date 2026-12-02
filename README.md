@@ -289,6 +289,7 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `POLL_INTERVAL_SECONDS` | `300` | Time between cycles |
 | `REEVAL_INTERVAL_HOURS` | `6` | Forecast cache lifetime |
 | `SERIES_TICKERS` | empty | Restrict the scan to these series |
+| `EXCLUDE_CATEGORIES` | empty | Kalshi categories never forecast or traded, e.g. `Sports`. The newest markets are almost all sports, so raise `MAX_MARKETS_PER_SCAN` (e.g. `200000`) when excluding them |
 | `MONTHLY_BUDGET_USD` | `0` | Model spend to pace evenly over the calendar month; `0` turns pacing off |
 | `LOG_FORMAT` | `auto` | `pretty`, `text` (logfmt) or `json`. `auto` is `pretty` on a terminal and `text` when output is redirected |
 

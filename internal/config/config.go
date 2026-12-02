@@ -47,6 +47,9 @@ type Config struct {
 	MaxTimeToExpiry time.Duration
 	MinVolume24h    float64
 	SeriesTickers   []string
+	// ExcludeCategories are Kalshi series categories the bot stays out of,
+	// matched without regard to case.
+	ExcludeCategories []string
 
 	PollInterval         time.Duration
 	ReevalInterval       time.Duration
@@ -104,6 +107,8 @@ func Load() (Config, error) {
 		MaxTimeToExpiry: r.duration("MAX_DAYS_TO_EXPIRY", 30, 24*time.Hour),
 		MinVolume24h:    r.float("MIN_VOLUME_24H", 500),
 		SeriesTickers:   r.list("SERIES_TICKERS"),
+
+		ExcludeCategories: r.list("EXCLUDE_CATEGORIES"),
 
 		PollInterval:         r.duration("POLL_INTERVAL_SECONDS", 300, time.Second),
 		ReevalInterval:       r.duration("REEVAL_INTERVAL_HOURS", 6, time.Hour),
