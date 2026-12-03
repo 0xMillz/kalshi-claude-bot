@@ -203,6 +203,7 @@ func (c *Client) attempt(ctx context.Context, r request, fullURL string, payload
 		return false, fmt.Errorf("%w: %s %s: %w", ErrOutcomeUnknown, r.method, r.path, err)
 	}
 	defer resp.Body.Close()
+	c.pacers.bucket(r).observe(resp.Header)
 
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -224,6 +225,9 @@ func (c *Client) attempt(ctx context.Context, r request, fullURL string, payload
 	apiErr := parseAPIError(resp.StatusCode, data)
 	switch {
 	case resp.StatusCode == http.StatusTooManyRequests:
+		c.logger.Debug("kalshi rate limit hit", "path", r.path,
+			"bucket_capacity", resp.Header.Get(headerRateLimit), "tokens_left", resp.Header.Get(headerRateRemaining),
+			"request_cost", resp.Header.Get(headerRateCost), "seconds_to_full", resp.Header.Get(headerRateReset))
 		return true, apiErr
 	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout:
 		if r.idempotent {

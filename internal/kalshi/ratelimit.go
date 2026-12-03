@@ -3,8 +3,20 @@ package kalshi
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
+)
+
+const (
+	headerRateLimit     = "X-RateLimit-Limit"
+	headerRateRemaining = "X-RateLimit-Remaining"
+	headerRateCost      = "X-RateLimit-Cost"
+	headerRateReset     = "X-RateLimit-Reset"
+
+	// refillMargin pads a wait computed from the server's figures, which
+	// can lag by a fraction of a second.
+	refillMargin = 1.1
 )
 
 // RateLimits are the smallest gaps the client leaves between requests in
@@ -65,6 +77,37 @@ func (p *pacer) wait(ctx context.Context) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// observe pushes the next call back when the server reports that its bucket
+// does not hold enough tokens for another request of the same cost. The
+// documented limits are only a starting point: the response headers say
+// what the bucket actually holds and how fast it refills.
+func (p *pacer) observe(h http.Header) {
+	if p.gap <= 0 {
+		return
+	}
+	limit, ok1 := headerNumber(h, headerRateLimit)
+	left, ok2 := headerNumber(h, headerRateRemaining)
+	cost, ok3 := headerNumber(h, headerRateCost)
+	reset, ok4 := headerNumber(h, headerRateReset)
+	if !ok1 || !ok2 || !ok3 || !ok4 || left >= cost || left >= limit || reset <= 0 {
+		return
+	}
+	// reset is the time to refill from left to limit.
+	perSecond := (limit - left) / reset
+	wait := time.Duration((cost - left) / perSecond * refillMargin * float64(time.Second))
+	at := time.Now().Add(wait)
+	p.mu.Lock()
+	if at.After(p.next) {
+		p.next = at
+	}
+	p.mu.Unlock()
+}
+
+func headerNumber(h http.Header, name string) (float64, bool) {
+	v, err := strconv.ParseFloat(h.Get(name), 64)
+	return v, err == nil
 }
 
 type pacers struct {

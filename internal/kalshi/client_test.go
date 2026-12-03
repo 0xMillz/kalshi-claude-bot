@@ -472,3 +472,29 @@ func TestRequestsArePacedPerBucket(t *testing.T) {
 		t.Errorf("paced request with an expired context: err = %v", err)
 	}
 }
+
+func TestPacingFollowsRateLimitHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// An empty 10-token bucket that refills in 200ms.
+		w.Header().Set("X-RateLimit-Limit", "10")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Cost", "10")
+		w.Header().Set("X-RateLimit-Reset", "0.200")
+		io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := NewClient(srv.URL+"/trade-api/v2", testSigner(t), WithRateLimits(RateLimits{Balance: time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	for range 2 {
+		if _, err := c.GetBalance(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if took := time.Since(start); took < 200*time.Millisecond {
+		t.Errorf("second balance read came after %s, before the bucket refilled", took)
+	}
+}
