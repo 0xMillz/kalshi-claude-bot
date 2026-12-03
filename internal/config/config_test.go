@@ -41,7 +41,7 @@ func TestLoadDefaults(t *testing.T) {
 	if !strings.Contains(c.KalshiBaseURL, "demo") {
 		t.Errorf("default base URL %q is not the demo environment", c.KalshiBaseURL)
 	}
-	if c.ClaudeModel != "claude-sonnet-4-6" || c.MaxSpread != 0.10 || c.MinTimeToExpiry != time.Hour ||
+	if c.ClaudeModel != "claude-sonnet-4-6" || c.MaxSpread != 0.10 || c.MinTimeToExpiry != 24*time.Hour ||
 		c.ReevalInterval != 6*time.Hour || c.PollInterval != 5*time.Minute || c.LogLevel != slog.LevelInfo || c.LogFormat != "auto" {
 		t.Errorf("unexpected defaults: %+v", c)
 	}

@@ -123,7 +123,7 @@ func Load() (Config, error) {
 		TakerFeeRate:          r.float("TAKER_FEE_RATE", 0.07),
 
 		MaxSpread:       r.float("MAX_SPREAD_CENTS", 10) / 100,
-		MinTimeToExpiry: r.duration("MIN_HOURS_TO_EXPIRY", 1, time.Hour),
+		MinTimeToExpiry: r.duration("MIN_HOURS_TO_EXPIRY", 24, time.Hour),
 		MaxTimeToExpiry: r.duration("MAX_DAYS_TO_EXPIRY", 30, 24*time.Hour),
 		MinVolume24h:    r.float("MIN_VOLUME_24H", 500),
 		SeriesTickers:   r.list("SERIES_TICKERS"),

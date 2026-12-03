@@ -20,6 +20,10 @@ Every `POLL_INTERVAL_SECONDS` the bot runs one cycle:
 3. **Pre-filter**, with no model calls: binary and active, two-sided quote, spread at most
    `MAX_SPREAD_CENTS`, at least `MIN_HOURS_TO_EXPIRY` left, enough 24h volume, not already held,
    not in an event already held, not on order cooldown. Survivors are ranked by 24h volume.
+   `MIN_HOURS_TO_EXPIRY` defaults to 24, which keeps the bot out of same-day markets: by then
+   the price reflects readings from the day itself (rainfall so far, the morning's gas price, the
+   current bitcoin price) that a web search lags. Daily markets that open less than 24 hours
+   before they close are never traded at that setting.
 4. **Forecast**. Reuse the cached forecast if it is still fresh; otherwise ask Claude, within
    the per-cycle, per-event and per-day budgets. Claude never sees the price.
 5. **Decide**. Compute the fee-adjusted edge on YES and on NO, take the better side, and size it.
