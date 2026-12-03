@@ -49,6 +49,8 @@ type Market struct {
 	RulesPrimary        string `json:"rules_primary"`
 	RulesSecondary      string `json:"rules_secondary"`
 	MVECollectionTicker string `json:"mve_collection_ticker"`
+	// ExchangeIndex is the matching-engine shard the market trades on.
+	ExchangeIndex int `json:"exchange_index"`
 }
 
 type SettlementSource struct {

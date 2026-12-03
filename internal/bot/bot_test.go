@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +33,7 @@ type fakeMarket struct {
 	yesBid, yesAsk string
 	volume24h      string
 	expires        time.Time
+	shard          int
 }
 
 func (m fakeMarket) json() map[string]any {
@@ -44,7 +48,7 @@ func (m fakeMarket) json() map[string]any {
 		"yes_bid_dollars":          m.yesBid, "yes_ask_dollars": m.yesAsk,
 		"no_bid_dollars": ask.Complement().String(), "no_ask_dollars": bid.Complement().String(),
 		"yes_bid_size_fp": "500.00", "yes_ask_size_fp": "500.00",
-		"volume_24h_fp": m.volume24h,
+		"volume_24h_fp": m.volume24h, "exchange_index": m.shard,
 	}
 }
 
@@ -55,9 +59,13 @@ type fakeKalshi struct {
 
 	markets      []fakeMarket
 	balanceCents int64
-	positions    []map[string]any
-	remoteOrders []map[string]any
-	orderStatus  int
+	// shardCents, when set, is served as the per-shard split of the balance.
+	shardCents     map[int]int64
+	transferBodies []map[string]any
+	transferStatus int
+	positions      []map[string]any
+	remoteOrders   []map[string]any
+	orderStatus    int
 
 	orderBodies  []map[string]any
 	unsignedHits []string
@@ -108,7 +116,30 @@ func (f *fakeKalshi) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/series/SPORT":
 		reply(map[string]any{"series": map[string]any{"ticker": "SPORT", "title": "The league", "category": "Sports", "fee_type": "quadratic", "fee_multiplier": 1}})
 	case path == "/portfolio/balance":
-		reply(map[string]any{"balance": f.balanceCents, "portfolio_value": 0})
+		bal := map[string]any{"balance": f.balanceCents, "portfolio_value": 0}
+		if f.shardCents != nil {
+			var total int64
+			shards := []map[string]any{}
+			for _, i := range slices.Sorted(maps.Keys(f.shardCents)) {
+				total += f.shardCents[i]
+				shards = append(shards, map[string]any{"exchange_index": i, "balance": fmt.Sprintf("%.4f", float64(f.shardCents[i])/100)})
+			}
+			bal["balance"], bal["balance_breakdown"] = total, shards
+		}
+		reply(bal)
+	case path == "/portfolio/intra_exchange_instance_transfer" && r.Method == http.MethodPost:
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		f.transferBodies = append(f.transferBodies, body)
+		if f.transferStatus != 0 {
+			w.WriteHeader(f.transferStatus)
+			io.WriteString(w, `{"error":{"code":"permission_denied","message":"permission denied"}}`)
+			return
+		}
+		cents := int64(body["amount"].(float64)) / 100
+		f.shardCents[int(body["source_exchange_shard"].(float64))] -= cents
+		f.shardCents[int(body["destination_exchange_shard"].(float64))] += cents
+		reply(map[string]any{"transfer_id": "tr-1"})
 	case path == "/portfolio/positions":
 		reply(map[string]any{"market_positions": f.positions, "event_positions": []any{}, "cursor": ""})
 	case path == "/portfolio/orders" && r.Method == http.MethodGet:
@@ -698,5 +729,88 @@ func TestExcludedCategoriesAreNotForecast(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "excluded_by_category=1") {
 		t.Errorf("cycle log does not count the excluded market:\n%s", logs.String())
+	}
+}
+
+func TestMarketsOnAnUnfundedShardAreSkipped(t *testing.T) {
+	h := newHarness(t, testConfig(false), true)
+	var logs strings.Builder
+	h.bot.log = slog.New(slog.NewTextHandler(&logs, nil))
+	unfunded, funded := liquidMarket("EMPTY"), liquidMarket("FUNDED")
+	unfunded.volume24h = "90000.00"
+	funded.shard = 2
+	h.kalshi.markets = []fakeMarket{unfunded, funded}
+	h.kalshi.shardCents = map[int]int64{0: 0, 2: 100000}
+	h.fc.forecasts["EMPTY"] = forecast(0.30)
+	h.fc.forecasts["FUNDED"] = forecast(0.30)
+
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 1 || got[0] != "FUNDED" {
+		t.Errorf("forecaster calls = %v, want only FUNDED", got)
+	}
+	if orders := h.kalshi.orders(); len(orders) != 1 || orders[0]["ticker"] != "FUNDED" {
+		t.Errorf("orders = %v, want one on FUNDED", orders)
+	}
+	if !strings.Contains(logs.String(), "on_unfunded_shard=1") {
+		t.Errorf("cycle log does not count the unfunded market:\n%s", logs.String())
+	}
+}
+
+func TestAutoTransferFundsTheOrdersShard(t *testing.T) {
+	cfg := testConfig(false)
+	cfg.AutoTransfer = true
+	h := newHarness(t, cfg, true)
+	h.bot.transferPoll = time.Millisecond
+	m := liquidMarket("EDGE")
+	m.shard = 2
+	h.kalshi.markets = []fakeMarket{m}
+	h.kalshi.shardCents = map[int]int64{0: 100000, 2: 150}
+	h.fc.forecasts["EDGE"] = forecast(0.30)
+
+	h.cycle(t)
+	if len(h.kalshi.transferBodies) != 1 {
+		t.Fatalf("sent %d transfers, want 1", len(h.kalshi.transferBodies))
+	}
+	tr := h.kalshi.transferBodies[0]
+	if tr["source"] != "event_contract" || tr["destination"] != "event_contract" ||
+		tr["source_exchange_shard"] != float64(0) || tr["destination_exchange_shard"] != float64(2) {
+		t.Errorf("transfer body = %v", tr)
+	}
+	orders := h.kalshi.orders()
+	if len(orders) != 1 || orders[0]["ticker"] != "EDGE" {
+		t.Fatalf("orders = %v, want one on EDGE", orders)
+	}
+	// The transfer covers exactly what the order costs beyond the $1.50
+	// already on its shard, to the cent.
+	contracts, _ := strconv.ParseFloat(orders[0]["count"].(string), 64)
+	moved := tr["amount"].(float64) / 10000
+	if cost := contracts * 0.56; moved < cost-1.50 || moved > cost-1.50+contracts*0.02+0.01 {
+		t.Errorf("moved $%.2f for an order costing $%.2f before fees", moved, cost)
+	}
+	if got := h.kalshi.shardCents[2]; got < 0 {
+		t.Errorf("shard 2 balance = %d cents", got)
+	}
+}
+
+func TestOrderIsNotSentWhenTransferIsRefused(t *testing.T) {
+	cfg := testConfig(false)
+	cfg.AutoTransfer = true
+	h := newHarness(t, cfg, true)
+	h.bot.transferPoll = time.Millisecond
+	var logs strings.Builder
+	h.bot.log = slog.New(slog.NewTextHandler(&logs, nil))
+	m := liquidMarket("EDGE")
+	m.shard = 2
+	h.kalshi.markets = []fakeMarket{m}
+	h.kalshi.shardCents = map[int]int64{0: 100000, 2: 0}
+	h.kalshi.transferStatus = http.StatusForbidden
+	h.fc.forecasts["EDGE"] = forecast(0.30)
+
+	h.cycle(t)
+	if orders := h.kalshi.orders(); len(orders) != 0 {
+		t.Errorf("orders = %v, want none", orders)
+	}
+	if !strings.Contains(logs.String(), "Transfers scope") {
+		t.Errorf("log does not explain the missing scope:\n%s", logs.String())
 	}
 }

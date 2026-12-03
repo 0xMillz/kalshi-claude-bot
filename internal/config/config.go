@@ -60,10 +60,13 @@ type Config struct {
 	MaxForecastsPerEvent int
 	MaxMarketsPerScan    int
 
-	DryRun    bool
-	DBPath    string
-	LogLevel  slog.Level
-	LogFormat string
+	DryRun bool
+	// AutoTransfer lets the bot move cash between Kalshi exchange shards to
+	// fund an order. The API key needs the transfer scope.
+	AutoTransfer bool
+	DBPath       string
+	LogLevel     slog.Level
+	LogFormat    string
 }
 
 // HasKalshiCredentials reports whether signed requests are possible.
@@ -119,9 +122,10 @@ func Load() (Config, error) {
 		MaxForecastsPerEvent: r.integer("MAX_FORECASTS_PER_EVENT", 2),
 		MaxMarketsPerScan:    r.integer("MAX_MARKETS_PER_SCAN", 10000),
 
-		DryRun:    r.boolean("DRY_RUN", true),
-		DBPath:    r.str("DB_PATH", "kalshi-bot.db"),
-		LogFormat: strings.ToLower(r.str("LOG_FORMAT", "auto")),
+		DryRun:       r.boolean("DRY_RUN", true),
+		AutoTransfer: r.boolean("AUTO_TRANSFER", false),
+		DBPath:       r.str("DB_PATH", "kalshi-bot.db"),
+		LogFormat:    strings.ToLower(r.str("LOG_FORMAT", "auto")),
 	}
 	if !c.Pricing.Known() {
 		c.Pricing.InputPerMTok, c.Pricing.OutputPerMTok, _ = budget.ListPrice(c.ClaudeModel)

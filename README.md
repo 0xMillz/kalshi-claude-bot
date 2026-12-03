@@ -145,6 +145,17 @@ caching and budgets, and reconciliation of orders with an unknown outcome.
 `DRY_RUN` defaults to `true`, and the bot refuses to start live without Kalshi credentials. Use a
 separate `DB_PATH` per environment so demo history does not mix with production.
 
+Kalshi splits trading across exchange shards, and an API order can only spend cash held on its
+market's shard (the website moves cash for you; the API does not). The startup log shows
+`balance_by_shard_usd` when the account has more than one shard. By default the bot skips markets
+on a shard with no cash and sizes each order from its own shard's cash; move cash yourself at
+<https://kalshi.com/account/exchange-indexes> (most non-sports markets are on shard 0).
+
+With `AUTO_TRANSFER=true` the bot treats the account's cash as one pool. Before a live order it
+moves the shortfall, to the cent, from the shards holding the most cash, waits for it to arrive,
+and only then sends the order. This needs an API key with the Transfers scope, which is a wider
+grant than trading alone. Transfers stay inside your Kalshi account.
+
 ## The decision in detail
 
 For a forecast probability `p` of YES, a YES ask `a_yes` and a NO ask `a_no` (the NO ask is one
@@ -290,6 +301,7 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `REEVAL_INTERVAL_HOURS` | `6` | Forecast cache lifetime |
 | `SERIES_TICKERS` | empty | Restrict the scan to these series |
 | `EXCLUDE_CATEGORIES` | empty | Kalshi categories never forecast or traded, e.g. `Sports`. The newest markets are almost all sports, so raise `MAX_MARKETS_PER_SCAN` (e.g. `200000`) when excluding them |
+| `AUTO_TRANSFER` | `false` | Move cash between Kalshi exchange shards to fund an order. Needs the Transfers scope on the API key; see "Going live" |
 | `MONTHLY_BUDGET_USD` | `0` | Model spend to pace evenly over the calendar month; `0` turns pacing off |
 | `LOG_FORMAT` | `auto` | `pretty`, `text` (logfmt) or `json`. `auto` is `pretty` on a terminal and `text` when output is redirected |
 

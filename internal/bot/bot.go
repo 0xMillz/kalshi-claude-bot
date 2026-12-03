@@ -4,11 +4,13 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -31,6 +33,7 @@ const (
 	minForecastTTL    = 15 * time.Minute
 	metadataTTL       = 6 * time.Hour
 	orderTimeout      = 20 * time.Second
+	transferPolls     = 15
 	// Kalshi's order reads lag writes, so an order is not declared missing
 	// until it has had time to appear.
 	reconcileMinAge  = 30 * time.Second
@@ -46,6 +49,9 @@ type Bot struct {
 	params     strategy.Params
 	log        *slog.Logger
 	now        func() time.Time
+	// transferPoll is how often a shard balance is re-read while a transfer
+	// is in flight. Kalshi allows one balance read per second.
+	transferPoll time.Duration
 
 	events map[string]cached[kalshi.Event]
 	series map[string]cached[kalshi.Series]
@@ -73,10 +79,11 @@ func New(cfg config.Config, client *kalshi.Client, fc forecaster.Forecaster, st 
 			MinVolume24h:    cfg.MinVolume24h,
 			MediumRiskScale: 0.5,
 		},
-		log:    logger,
-		now:    time.Now,
-		events: make(map[string]cached[kalshi.Event]),
-		series: make(map[string]cached[kalshi.Series]),
+		log:          logger,
+		now:          time.Now,
+		transferPoll: time.Second,
+		events:       make(map[string]cached[kalshi.Event]),
+		series:       make(map[string]cached[kalshi.Series]),
 	}
 }
 
@@ -98,8 +105,11 @@ func (b *Bot) Preflight(ctx context.Context) error {
 		}
 		return fmt.Errorf("kalshi credential check: %w", err)
 	}
-	b.log.Info("Kalshi credentials verified",
-		"balance_usd", cents(bal.Balance), "portfolio_value_usd", cents(bal.PortfolioValue))
+	attrs := []any{"balance_usd", cents(bal.Balance), "portfolio_value_usd", cents(bal.PortfolioValue)}
+	if len(bal.Shards) > 1 {
+		attrs = append(attrs, "balance_by_shard_usd", describeShards(bal.Shards))
+	}
+	b.log.Info("Kalshi credentials verified", attrs...)
 	return nil
 }
 
@@ -125,8 +135,14 @@ func (b *Bot) Run(ctx context.Context) error {
 // account is the bot's view of what it can spend and what it already holds.
 // It is updated in place as orders are placed within a cycle.
 type account struct {
-	bankroll    float64
-	cash        float64
+	bankroll float64
+	cash     float64
+	// shardCash is cash by exchange shard; nil when the split is unknown,
+	// as in a dry run.
+	shardCash map[int]float64
+	// pooled means cash on any shard can fund any order, because the bot
+	// moves it where it is needed.
+	pooled      bool
 	exposure    float64
 	heldTickers map[string]bool
 	heldEvents  map[string]bool
@@ -135,6 +151,29 @@ type account struct {
 
 func (a *account) exposureBudget(maxPct float64) float64 {
 	return a.bankroll*maxPct - a.exposure
+}
+
+// cashOn is what an order on the given exchange shard can spend. Kalshi does
+// not move cash between shards for API orders.
+func (a *account) cashOn(shard int) float64 {
+	if a.shardCash == nil || a.pooled {
+		return a.cash
+	}
+	return math.Min(a.cash, a.shardCash[shard])
+}
+
+func (a *account) setShards(shards []kalshi.ShardBalance) {
+	a.shardCash = make(map[int]float64, len(shards))
+	for _, sh := range shards {
+		a.shardCash[sh.ExchangeIndex] = float64(sh.Balance)
+	}
+}
+
+func (a *account) spend(shard int, usd float64) {
+	a.cash -= usd
+	if a.shardCash != nil {
+		a.shardCash[shard] -= usd
+	}
 }
 
 func (a *account) hold(ticker, eventTicker string) {
@@ -150,6 +189,8 @@ type cycleStats struct {
 	deferred int
 	// excluded counts candidates in a category listed in EXCLUDE_CATEGORIES.
 	excluded int
+	// unfunded counts candidates on an exchange shard holding no cash.
+	unfunded int
 	costUSD  float64
 }
 
@@ -193,6 +234,7 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 		return err
 	}
 	perEvent := make(map[string]int)
+	warnedShards := make(map[int]bool)
 
 	for _, m := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -205,6 +247,15 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 		}
 		// An order placed earlier in this cycle can put its whole event off limits.
 		if acct.heldEvents[m.EventTicker] {
+			continue
+		}
+		if acct.cashOn(m.ExchangeIndex) <= 0 {
+			if !warnedShards[m.ExchangeIndex] {
+				warnedShards[m.ExchangeIndex] = true
+				b.log.Warn("no cash on this exchange shard; skipping its markets. Kalshi funds API orders only from the market's own shard: set AUTO_TRANSFER=true or move cash at https://kalshi.com/account/exchange-indexes",
+					"exchange_index", m.ExchangeIndex, "cash_usd", round2(acct.cash))
+			}
+			stats.unfunded++
 			continue
 		}
 		if len(b.cfg.ExcludeCategories) > 0 {
@@ -281,6 +332,9 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	}
 	if len(b.cfg.ExcludeCategories) > 0 {
 		attrs = append(attrs, "excluded_by_category", stats.excluded)
+	}
+	if stats.unfunded > 0 {
+		attrs = append(attrs, "on_unfunded_shard", stats.unfunded)
 	}
 	if b.cfg.Pricing.Known() {
 		attrs = append(attrs, "model_cost_usd", round4(stats.costUSD))
@@ -449,6 +503,10 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 
 	acct.bankroll = math.Min(b.cfg.BankrollUSD, cents(bal.EquityCents()))
 	acct.cash = cents(bal.Balance)
+	if len(bal.Shards) > 0 {
+		acct.setShards(bal.Shards)
+		acct.pooled = b.cfg.AutoTransfer
+	}
 	b.log.Debug("account loaded", "bankroll_usd", round2(acct.bankroll), "cash_usd", round2(acct.cash),
 		"exposure_usd", round2(acct.exposure), "day_pnl_usd", -loss)
 	return acct, false, nil
@@ -759,7 +817,7 @@ func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastR
 		LowConfidence:  rec.Confidence == string(forecaster.Low),
 		FeeRate:        rec.FeeRate,
 		Bankroll:       acct.bankroll,
-		AvailableCash:  acct.cash,
+		AvailableCash:  acct.cashOn(m.ExchangeIndex),
 		ExposureBudget: acct.exposureBudget(b.cfg.MaxTotalExposurePct),
 	}
 
@@ -833,11 +891,14 @@ func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRe
 		}
 		b.log.Info("DRY RUN: would place order", attrs...)
 		acct.hold(m.Ticker, m.EventTicker)
-		acct.cash -= d.Cost()
+		acct.spend(m.ExchangeIndex, d.Cost())
 		acct.exposure += d.Cost()
 		return true
 	}
 
+	if !b.fund(ctx, m.ExchangeIndex, d.Cost(), acct) {
+		return false
+	}
 	if err := b.store.InsertOrder(ctx, record); err != nil {
 		b.logInsertError(err, order.ClientOrderID)
 		return false
@@ -876,7 +937,7 @@ func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRe
 		update.CostUSD = filled * fillPrice
 		update.FeeUSD = filled * float64(res.AverageFeePaid)
 		update.Status = fillStatus(filled, d.Contracts)
-		acct.cash -= update.CostUSD + update.FeeUSD
+		acct.spend(m.ExchangeIndex, update.CostUSD+update.FeeUSD)
 		acct.exposure += update.CostUSD
 		b.log.Info("order placed", append(attrs, "order_id", res.OrderID, "status", update.Status,
 			"filled", filled, "fill_cost_usd", round2(update.CostUSD), "fill_fee_usd", round4(update.FeeUSD))...)
@@ -885,6 +946,90 @@ func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRe
 		b.log.Error("failed to record order outcome", "client_order_id", order.ClientOrderID, "error", uerr)
 	}
 	return true
+}
+
+// fund makes sure an exchange shard holds needUSD before an order is sent
+// there, moving the shortfall from the shards with the most cash. It reports
+// whether the order can go ahead.
+func (b *Bot) fund(ctx context.Context, shard int, needUSD float64, acct *account) bool {
+	if !acct.pooled {
+		return true
+	}
+	// Whole cents, rounded up, in centicents.
+	short := int64(math.Ceil((needUSD-acct.shardCash[shard])*100-1e-9)) * 100
+	if short <= 0 {
+		return true
+	}
+	sources := make([]int, 0, len(acct.shardCash))
+	for i := range acct.shardCash {
+		if i != shard {
+			sources = append(sources, i)
+		}
+	}
+	slices.SortFunc(sources, func(x, y int) int {
+		return cmp.Or(cmp.Compare(acct.shardCash[y], acct.shardCash[x]), cmp.Compare(x, y))
+	})
+	for _, from := range sources {
+		if short <= 0 {
+			break
+		}
+		amount := min(short, int64(math.Floor(acct.shardCash[from]*100+1e-9))*100)
+		if amount <= 0 {
+			continue
+		}
+		id, err := b.client.TransferBetweenShards(ctx, from, shard, amount)
+		if err != nil {
+			// Later orders this cycle are sized from their own shard's cash
+			// instead of repeating a transfer that does not work.
+			acct.pooled = false
+			attrs := []any{"from_exchange", from, "to_exchange", shard, "amount_usd", float64(amount) / 10000, "error", err}
+			var apiErr *kalshi.APIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+				attrs = append(attrs, "hint", "the Kalshi API key needs the Transfers scope")
+			}
+			b.log.Warn("could not move cash between exchange shards; order not placed", attrs...)
+			return false
+		}
+		b.log.Info("moving cash between exchange shards",
+			"from_exchange", from, "to_exchange", shard, "amount_usd", float64(amount)/10000, "transfer_id", id)
+		short -= amount
+	}
+	if short > 0 {
+		b.log.Warn("not enough cash across exchange shards for this order; order not placed",
+			"exchange", shard, "needed_usd", round2(needUSD))
+		return false
+	}
+
+	// Transfers are applied asynchronously, and an order sent before the cash
+	// lands is rejected.
+	for range transferPolls {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(b.transferPoll):
+		}
+		bal, err := b.client.GetBalance(ctx)
+		if err != nil {
+			b.log.Warn("could not read the balance after a transfer", "error", err)
+			continue
+		}
+		acct.cash = cents(bal.Balance)
+		acct.setShards(bal.Shards)
+		if acct.shardCash[shard] >= needUSD-1e-9 {
+			return true
+		}
+	}
+	b.log.Warn("transferred cash has not arrived on the exchange shard; order not placed",
+		"exchange", shard, "needed_usd", round2(needUSD), "cash_on_exchange_usd", round2(acct.shardCash[shard]))
+	return false
+}
+
+func describeShards(shards []kalshi.ShardBalance) string {
+	parts := make([]string, len(shards))
+	for i, sh := range shards {
+		parts[i] = fmt.Sprintf("%d: %.2f", sh.ExchangeIndex, float64(sh.Balance))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func (b *Bot) logInsertError(err error, clientOrderID string) {

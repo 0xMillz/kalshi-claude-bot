@@ -364,3 +364,46 @@ func TestClientOrderID(t *testing.T) {
 		}
 	}
 }
+
+func TestTransferBetweenShards(t *testing.T) {
+	key := newRSAKey(t)
+	signer, err := NewSigner("key-id", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/trade-api/v2/portfolio/intra_exchange_instance_transfer" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		ts := r.Header.Get(HeaderAccessTimestamp)
+		verifyPSS(t, &key.PublicKey, ts+"POST/trade-api/v2/portfolio/intra_exchange_instance_transfer", r.Header.Get(HeaderAccessSignature))
+		json.NewDecoder(r.Body).Decode(&got)
+		io.WriteString(w, `{"transfer_id":"tr-9"}`)
+	}), signer)
+
+	// $3.10 is 31,000 centicents.
+	id, err := c.TransferBetweenShards(context.Background(), 0, 2, 31000)
+	if err != nil || id != "tr-9" {
+		t.Fatalf("id = %q, err = %v", id, err)
+	}
+	want := map[string]any{
+		"source": "event_contract", "destination": "event_contract", "amount": float64(31000),
+		"source_exchange_shard": float64(0), "destination_exchange_shard": float64(2),
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("body[%q] = %v, want %v", k, got[k], v)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("body has unexpected fields: %v", got)
+	}
+
+	if _, err := c.TransferBetweenShards(context.Background(), 1, 1, 100); err == nil {
+		t.Error("transfer within one shard was not refused")
+	}
+	if _, err := c.TransferBetweenShards(context.Background(), 0, 1, 0); err == nil {
+		t.Error("zero transfer was not refused")
+	}
+}

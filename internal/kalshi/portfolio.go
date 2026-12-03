@@ -2,15 +2,24 @@ package kalshi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 )
 
-// Balance amounts are in cents.
+// Balance amounts are in cents and cover every exchange shard.
 type Balance struct {
 	Balance        int64 `json:"balance"`
 	PortfolioValue int64 `json:"portfolio_value"`
+	// Shards splits Balance by exchange shard. An order can only spend the
+	// cash on its own market's shard.
+	Shards []ShardBalance `json:"balance_breakdown"`
+}
+
+type ShardBalance struct {
+	ExchangeIndex int     `json:"exchange_index"`
+	Balance       Dollars `json:"balance"`
 }
 
 // EquityCents is cash plus the current value of open positions.
@@ -39,6 +48,41 @@ func (c *Client) GetBalance(ctx context.Context) (Balance, error) {
 	var out Balance
 	err := c.do(ctx, request{method: http.MethodGet, path: "/portfolio/balance", idempotent: true, needsAuth: true}, &out)
 	return out, err
+}
+
+// predictionsAccount names the event-contract account in transfer requests.
+const predictionsAccount = "event_contract"
+
+type shardTransferRequest struct {
+	Source           string `json:"source"`
+	Destination      string `json:"destination"`
+	Amount           int64  `json:"amount"`
+	SourceShard      int    `json:"source_exchange_shard"`
+	DestinationShard int    `json:"destination_exchange_shard"`
+}
+
+// TransferBetweenShards moves cash between two exchange shards of the
+// primary account and returns Kalshi's transfer ID. The amount is in
+// centicents ($0.0001). Kalshi applies the transfer asynchronously, so the
+// destination balance must be read back before the cash is relied on. The
+// API key needs the transfer scope.
+func (c *Client) TransferBetweenShards(ctx context.Context, from, to int, centicents int64) (string, error) {
+	switch {
+	case from == to:
+		// Kalshi would treat this as a subaccount transfer.
+		return "", fmt.Errorf("kalshi: transfer source and destination are both shard %d", from)
+	case centicents <= 0:
+		return "", fmt.Errorf("kalshi: transfer amount %d is not positive", centicents)
+	}
+	body := shardTransferRequest{
+		Source: predictionsAccount, Destination: predictionsAccount,
+		Amount: centicents, SourceShard: from, DestinationShard: to,
+	}
+	var out struct {
+		TransferID string `json:"transfer_id"`
+	}
+	err := c.do(ctx, request{method: http.MethodPost, path: "/portfolio/intra_exchange_instance_transfer", body: body, needsAuth: true}, &out)
+	return out.TransferID, err
 }
 
 // GetOpenPositions returns every unsettled position with non-zero net

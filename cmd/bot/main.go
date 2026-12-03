@@ -104,6 +104,9 @@ func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
 	if cfg.MonthlyBudgetUSD > 0 {
 		attrs = append(attrs, "monthly_budget_usd", cfg.MonthlyBudgetUSD)
 	}
+	if cfg.AutoTransfer {
+		attrs = append(attrs, "auto_transfer", true)
+	}
 	switch {
 	case cfg.DryRun:
 		logger.Info("starting in DRY RUN mode: orders are logged, never sent", attrs...)
