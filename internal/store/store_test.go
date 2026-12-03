@@ -203,3 +203,38 @@ func TestStatePersistsAcrossReopen(t *testing.T) {
 		t.Errorf("day baseline lost on reopen: %+v", d)
 	}
 }
+
+func TestOpenAddsActionColumnToAnOlderDatabase(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bot.db")
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE orders DROP COLUMN action`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO orders (client_order_id, ticker, side, price, contracts, filled, status, dry_run, created_at, updated_at)
+		VALUES ('old', 'T', 'no', 0.56, 3, 3, 'filled', 0, 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	s, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.InsertOrder(ctx, OrderRecord{ClientOrderID: "new", Ticker: "T", Action: ActionSell, Side: "no",
+		Price: 0.8, Contracts: 2, Filled: 2, Status: OrderFilled, CreatedAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	fills, err := s.LiveFills(ctx, "T")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fills) != 2 || fills[0].Action != ActionBuy || fills[1].Action != ActionSell {
+		t.Errorf("fills = %+v", fills)
+	}
+}

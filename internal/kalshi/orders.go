@@ -37,6 +37,7 @@ type createOrderRequest struct {
 	Price                   Price  `json:"price"`
 	TimeInForce             string `json:"time_in_force"`
 	SelfTradePreventionType string `json:"self_trade_prevention_type"`
+	ReduceOnly              bool   `json:"reduce_only,omitempty"`
 }
 
 // BuyOrder is a marketable limit order to open a position on one outcome.
@@ -83,6 +84,32 @@ func (o BuyOrder) request() createOrderRequest {
 	return r
 }
 
+// SellOrder is a marketable limit order to close contracts held on one
+// outcome. Its fields mean the same as BuyOrder's, with Price the least the
+// seller accepts per contract on Side.
+type SellOrder BuyOrder
+
+// Selling is the opposite book side from buying. ReduceOnly makes the
+// exchange cap the order at the position held, so a stale position count
+// cannot open a position on the other outcome.
+func (o SellOrder) request() createOrderRequest {
+	r := createOrderRequest{
+		Ticker:                  o.Ticker,
+		ClientOrderID:           o.ClientOrderID,
+		Side:                    bookSideAsk,
+		Count:                   CountFromWhole(o.Contracts),
+		Price:                   o.Price,
+		TimeInForce:             timeInForceIOC,
+		SelfTradePreventionType: selfTradeTakerAtCross,
+		ReduceOnly:              true,
+	}
+	if o.Side == SideNo {
+		r.Side = bookSideBid
+		r.Price = o.Price.Complement()
+	}
+	return r
+}
+
 // OrderResult is the exchange's immediate answer. A 201 means the order was
 // accepted, not that it traded: FillCount says how much actually executed.
 type OrderResult struct {
@@ -101,6 +128,18 @@ type OrderResult struct {
 func (c *Client) PlaceBuyOrder(ctx context.Context, o BuyOrder) (OrderResult, error) {
 	var out OrderResult
 	if err := o.validate(); err != nil {
+		return out, err
+	}
+	err := c.do(ctx, request{method: http.MethodPost, path: "/portfolio/events/orders", body: o.request(), needsAuth: true}, &out)
+	return out, err
+}
+
+// PlaceSellOrder submits an immediate-or-cancel limit order that can only
+// reduce an existing position. Errors carry the same meaning as for
+// PlaceBuyOrder.
+func (c *Client) PlaceSellOrder(ctx context.Context, o SellOrder) (OrderResult, error) {
+	var out OrderResult
+	if err := BuyOrder(o).validate(); err != nil {
 		return out, err
 	}
 	err := c.do(ctx, request{method: http.MethodPost, path: "/portfolio/events/orders", body: o.request(), needsAuth: true}, &out)

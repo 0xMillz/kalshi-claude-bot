@@ -64,9 +64,22 @@ type Config struct {
 	// AutoTransfer lets the bot move cash between Kalshi exchange shards to
 	// fund an order. The API key needs the transfer scope.
 	AutoTransfer bool
-	DBPath       string
-	LogLevel     slog.Level
-	LogFormat    string
+	// SellAboveForecast sells a position once the market bids more for it,
+	// after the fee, than the latest forecast says it is worth.
+	SellAboveForecast bool
+	// ReviewPositions re-forecasts held positions so the exit rule works
+	// from a current estimate.
+	ReviewPositions bool
+	// ReviewIntervalShare schedules a review once the forecast's age reaches
+	// this share of the time left to settlement, up to ReviewMaxInterval.
+	ReviewIntervalShare float64
+	ReviewMaxInterval   time.Duration
+	// ReviewMinValueMultiple skips a scheduled review of a position worth
+	// less than this many times what a forecast costs. Zero disables it.
+	ReviewMinValueMultiple float64
+	DBPath                 string
+	LogLevel               slog.Level
+	LogFormat              string
 }
 
 // HasKalshiCredentials reports whether signed requests are possible.
@@ -124,8 +137,14 @@ func Load() (Config, error) {
 
 		DryRun:       r.boolean("DRY_RUN", true),
 		AutoTransfer: r.boolean("AUTO_TRANSFER", false),
-		DBPath:       r.str("DB_PATH", "kalshi-bot.db"),
-		LogFormat:    strings.ToLower(r.str("LOG_FORMAT", "auto")),
+
+		SellAboveForecast:      r.boolean("SELL_ABOVE_FORECAST", false),
+		ReviewPositions:        r.boolean("REVIEW_POSITIONS", false),
+		ReviewIntervalShare:    r.float("REVIEW_INTERVAL_SHARE", 0.5),
+		ReviewMaxInterval:      r.duration("REVIEW_MAX_INTERVAL_DAYS", 7, 24*time.Hour),
+		ReviewMinValueMultiple: r.float("REVIEW_MIN_VALUE_MULTIPLE", 10),
+		DBPath:                 r.str("DB_PATH", "kalshi-bot.db"),
+		LogFormat:              strings.ToLower(r.str("LOG_FORMAT", "auto")),
 	}
 	if !c.Pricing.Known() {
 		c.Pricing.InputPerMTok, c.Pricing.OutputPerMTok, _ = budget.ListPrice(c.ClaudeModel)
@@ -154,6 +173,10 @@ func (c Config) validate() []error {
 	check(c.MaxEdge == 0 || c.MaxEdge > c.MinEdge, "MAX_EDGE must be greater than MIN_EDGE, or 0 to disable")
 	check(c.KellyFraction > 0 && c.KellyFraction <= 1, "KELLY_FRACTION must be in (0, 1]")
 	check(c.MaxBetPct > 0 && c.MaxBetPct <= 1, "MAX_BET_PCT must be in (0, 1]")
+	check(!c.ReviewPositions || c.SellAboveForecast, "REVIEW_POSITIONS needs SELL_ABOVE_FORECAST=true; a review only matters if it can lead to a sale")
+	check(c.ReviewIntervalShare > 0 && c.ReviewIntervalShare <= 1, "REVIEW_INTERVAL_SHARE must be in (0, 1]")
+	check(c.ReviewMaxInterval > 0, "REVIEW_MAX_INTERVAL_DAYS must be positive")
+	check(c.ReviewMinValueMultiple >= 0, "REVIEW_MIN_VALUE_MULTIPLE must not be negative")
 	check(c.MaxTotalExposurePct > 0 && c.MaxTotalExposurePct <= 1, "MAX_TOTAL_EXPOSURE_PCT must be in (0, 1]")
 	check(c.MaxDailyLossUSD > 0, "MAX_DAILY_LOSS_USD must be positive")
 	check(c.TakerFeeRate >= 0 && c.TakerFeeRate < 1, "TAKER_FEE_RATE must be in [0, 1)")

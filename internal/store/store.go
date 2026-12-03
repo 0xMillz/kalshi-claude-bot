@@ -105,7 +105,25 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: apply schema: %w", err)
 	}
+	if err := migrate(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: migrate: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// migrate adds columns introduced after a database was first created.
+func migrate(ctx context.Context, db *sql.DB) error {
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('orders') WHERE name = 'action'`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := db.ExecContext(ctx, `ALTER TABLE orders ADD COLUMN action TEXT NOT NULL DEFAULT 'buy'`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -209,17 +227,25 @@ func (s *Store) UsageSince(ctx context.Context, t time.Time) ([]Usage, error) {
 	return out, rows.Err()
 }
 
+const (
+	ActionBuy  = "buy"
+	ActionSell = "sell"
+)
+
 type OrderRecord struct {
 	ClientOrderID string
 	OrderID       string
 	Ticker        string
 	EventTicker   string
-	Side          string
+	// Action is ActionBuy or ActionSell; empty is recorded as a buy.
+	Action string
+	Side   string
 	// Price is the limit price per contract on Side, in dollars.
 	Price     float64
 	Contracts int64
 	Filled    float64
-	// CostUSD is what the filled contracts cost, excluding fees.
+	// CostUSD is what the filled contracts cost, or for a sell what they
+	// fetched, excluding fees.
 	CostUSD     float64
 	FeeUSD      float64
 	Status      OrderStatus
@@ -233,12 +259,15 @@ type OrderRecord struct {
 }
 
 func (s *Store) InsertOrder(ctx context.Context, r OrderRecord) error {
+	if r.Action == "" {
+		r.Action = ActionBuy
+	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO orders (client_order_id, order_id, ticker, event_ticker, side, price, contracts, filled,
+		INSERT INTO orders (client_order_id, order_id, ticker, event_ticker, action, side, price, contracts, filled,
 			cost_usd, fee_usd, status, dry_run, probability, net_edge, error, closes_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (client_order_id) DO NOTHING`,
-		r.ClientOrderID, r.OrderID, r.Ticker, r.EventTicker, r.Side, r.Price, r.Contracts, r.Filled,
+		r.ClientOrderID, r.OrderID, r.Ticker, r.EventTicker, r.Action, r.Side, r.Price, r.Contracts, r.Filled,
 		r.CostUSD, r.FeeUSD, string(r.Status), r.DryRun, r.Probability, r.NetEdge, r.Error,
 		r.ClosesAt.Unix(), r.CreatedAt.Unix(), r.CreatedAt.Unix())
 	if err != nil {
@@ -277,7 +306,7 @@ func (s *Store) UpdateOrder(ctx context.Context, u OrderUpdate) error {
 	return nil
 }
 
-const orderColumns = `client_order_id, order_id, ticker, event_ticker, side, price, contracts, filled, cost_usd,
+const orderColumns = `client_order_id, order_id, ticker, event_ticker, action, side, price, contracts, filled, cost_usd,
 	fee_usd, status, dry_run, probability, net_edge, error, closes_at, created_at, updated_at`
 
 func (s *Store) queryOrders(ctx context.Context, where string, args ...any) ([]OrderRecord, error) {
@@ -293,7 +322,7 @@ func (s *Store) queryOrders(ctx context.Context, where string, args ...any) ([]O
 			status                   string
 			closes, created, updated int64
 		)
-		if err := rows.Scan(&r.ClientOrderID, &r.OrderID, &r.Ticker, &r.EventTicker, &r.Side, &r.Price, &r.Contracts,
+		if err := rows.Scan(&r.ClientOrderID, &r.OrderID, &r.Ticker, &r.EventTicker, &r.Action, &r.Side, &r.Price, &r.Contracts,
 			&r.Filled, &r.CostUSD, &r.FeeUSD, &status, &r.DryRun, &r.Probability, &r.NetEdge, &r.Error,
 			&closes, &created, &updated); err != nil {
 			return nil, fmt.Errorf("store: scan order: %w", err)
@@ -310,6 +339,12 @@ func (s *Store) queryOrders(ctx context.Context, where string, args ...any) ([]O
 // UnresolvedOrders returns live orders whose outcome was never confirmed.
 func (s *Store) UnresolvedOrders(ctx context.Context) ([]OrderRecord, error) {
 	return s.queryOrders(ctx, "dry_run = 0 AND status IN (?, ?)", string(OrderPending), string(OrderUnknown))
+}
+
+// LiveFills returns the live orders on a market that traded at least one
+// contract. Together they give the position the bot itself built there.
+func (s *Store) LiveFills(ctx context.Context, ticker string) ([]OrderRecord, error) {
+	return s.queryOrders(ctx, "ticker = ? AND dry_run = 0 AND filled > 0", ticker)
 }
 
 // OrdersSince returns every order decision recorded since t in the given

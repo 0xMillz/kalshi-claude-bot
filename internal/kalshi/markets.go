@@ -120,6 +120,12 @@ func bestBid(levels []Level) (Level, bool) {
 	return levels[len(levels)-1], true
 }
 
+// BestYesBid is the highest price at which YES can be sold right now.
+func (o Orderbook) BestYesBid() (Level, bool) { return bestBid(o.YesBids) }
+
+// BestNoBid is the highest price at which NO can be sold right now.
+func (o Orderbook) BestNoBid() (Level, bool) { return bestBid(o.NoBids) }
+
 // BestYesAsk is the cheapest price at which YES can be bought right now.
 func (o Orderbook) BestYesAsk() (Level, bool) {
 	l, ok := bestBid(o.NoBids)
@@ -212,6 +218,14 @@ func (c *Client) GetOrderbook(ctx context.Context, ticker string, depth int) (Or
 	}
 	err := c.do(ctx, request{method: http.MethodGet, path: "/markets/" + ticker + "/orderbook", query: q, idempotent: true}, &out)
 	return out.Orderbook, err
+}
+
+func (c *Client) GetMarket(ctx context.Context, ticker string) (Market, error) {
+	var out struct {
+		Market Market `json:"market"`
+	}
+	err := c.do(ctx, request{method: http.MethodGet, path: "/markets/" + ticker, idempotent: true}, &out)
+	return out.Market, err
 }
 
 func (c *Client) GetEvent(ctx context.Context, eventTicker string) (Event, error) {

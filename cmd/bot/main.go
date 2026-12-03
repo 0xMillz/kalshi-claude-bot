@@ -107,6 +107,12 @@ func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
 	if cfg.AutoTransfer {
 		attrs = append(attrs, "auto_transfer", true)
 	}
+	if cfg.SellAboveForecast {
+		attrs = append(attrs, "sell_above_forecast", true)
+	}
+	if cfg.ReviewPositions {
+		attrs = append(attrs, "review_positions", true)
+	}
 	switch {
 	case cfg.DryRun:
 		logger.Info("starting in DRY RUN mode: orders are logged, never sent", attrs...)

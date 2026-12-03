@@ -156,6 +156,44 @@ moves the shortfall, to the cent, from the shards holding the most cash, waits f
 and only then sends the order. This needs an API key with the Transfers scope, which is a wider
 grant than trading alone. Transfers stay inside your Kalshi account.
 
+## Exits
+
+By default the bot only buys, and every position is held until its market settles.
+
+With `SELL_ABOVE_FORECAST=true`, each live cycle starts by checking the positions the bot opened.
+For each one it reads the best bid on the side held and the latest stored forecast for that
+market. If the bid, less the taker fee, is above the forecast probability of that side winning,
+the position is worth more sold than held, and the bot sells into that bid with an
+immediate-or-cancel, reduce-only order. A position larger than the bid is sold over several cycles.
+
+- Only contracts the bot bought are sold. A position opened by hand is left alone.
+- Without `REVIEW_POSITIONS`, the forecast is the one that justified the buy, so the exit does
+  not react to news the model has not seen.
+- There is no price-based stop-loss: a position whose price falls is held unless a review lowers
+  the forecast below the bid.
+- Dry runs do not simulate exits.
+
+### Reviewing held positions
+
+With `REVIEW_POSITIONS=true` the bot forecasts a held market again, with fresh web searches, and
+the sell rule then compares the bid with the new probability. That covers both directions: a price
+that has run past the estimate is sold for a profit, and an estimate that news has cut below the
+bid is sold to limit the loss. As with every forecast, the model is not shown the market price.
+
+A position is reviewed when either of these is true:
+
+- **Scheduled:** the forecast's age has reached `REVIEW_INTERVAL_SHARE` of the time left to
+  settlement, capped at `REVIEW_MAX_INTERVAL_DAYS`. With the defaults, a market six hours out is
+  reviewed about every three hours, one two days out daily, and anything more than two weeks out
+  weekly.
+- **Price move:** the YES mid has moved more than `STALE_PRICE_MOVE_CENTS` since the forecast.
+
+Reviews are at least an hour apart, stop inside `MIN_HOURS_TO_EXPIRY` of settlement, and are
+retried after an hour if the forecast failed. A scheduled review is skipped when the position is
+worth less than `REVIEW_MIN_VALUE_MULTIPLE` times the cost of a forecast; a price move still gets
+one. Reviews run before new markets are forecast, draw on the same daily limit and monthly budget,
+and take at most half of `MAX_FORECASTS_PER_CYCLE`.
+
 ## The decision in detail
 
 For a forecast probability `p` of YES, a YES ask `a_yes` and a NO ask `a_no` (the NO ask is one
@@ -302,6 +340,11 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `SERIES_TICKERS` | empty | Restrict the scan to these series |
 | `EXCLUDE_CATEGORIES` | empty | Kalshi categories never forecast or traded, e.g. `Sports`. The newest markets are almost all sports, so raise `MAX_MARKETS_PER_SCAN` (e.g. `200000`) when excluding them |
 | `AUTO_TRANSFER` | `false` | Move cash between Kalshi exchange shards to fund an order. Needs the Transfers scope on the API key; see "Going live" |
+| `SELL_ABOVE_FORECAST` | `false` | Sell a position once the bid, after the fee, is above the forecast probability of it winning. See "Exits" |
+| `REVIEW_POSITIONS` | `false` | Re-forecast held positions so the sell rule uses a current estimate. Needs `SELL_ABOVE_FORECAST=true`. See "Exits" |
+| `REVIEW_INTERVAL_SHARE` | `0.5` | A review is due when the forecast's age reaches this share of the time left to settlement |
+| `REVIEW_MAX_INTERVAL_DAYS` | `7` | Longest gap between scheduled reviews |
+| `REVIEW_MIN_VALUE_MULTIPLE` | `10` | Skip a scheduled review of a position worth less than this many forecasts' cost. `0` disables |
 | `MONTHLY_BUDGET_USD` | `0` | Model spend to pace evenly over the calendar month; `0` turns pacing off |
 | `LOG_FORMAT` | `auto` | `pretty`, `text` (logfmt) or `json`. `auto` is `pretty` on a terminal and `text` when output is redirected |
 

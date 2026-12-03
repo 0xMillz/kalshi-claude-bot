@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -102,6 +103,14 @@ func (f *fakeKalshi) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		reply(map[string]any{"orderbook_fp": map[string]any{"yes_dollars": []any{}, "no_dollars": []any{}}})
+	case strings.HasPrefix(path, "/markets/"):
+		for _, m := range f.markets {
+			if m.ticker == strings.TrimPrefix(path, "/markets/") {
+				reply(map[string]any{"market": m.json()})
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
 	case strings.HasPrefix(path, "/events/"):
 		event, series := strings.TrimPrefix(path, "/events/"), "SER"
 		if f.sportsEvents[event] {
@@ -812,5 +821,170 @@ func TestOrderIsNotSentWhenTransferIsRefused(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "Transfers scope") {
 		t.Errorf("log does not explain the missing scope:\n%s", logs.String())
+	}
+}
+
+// heldNo opens an 86-contract NO position on EDGE at 0.56 through the bot,
+// forecast at a 70% chance of NO, and returns the harness with the position
+// reported by the exchange.
+func heldNo(t *testing.T, configure ...func(*config.Config)) *harness {
+	t.Helper()
+	cfg := testConfig(false)
+	cfg.SellAboveForecast = true
+	for _, f := range configure {
+		f(&cfg)
+	}
+	h := newHarness(t, cfg, true)
+	h.kalshi.markets = []fakeMarket{liquidMarket("EDGE")}
+	h.fc.forecasts["EDGE"] = forecast(0.30)
+	h.cycle(t)
+	if n := len(h.kalshi.orders()); n != 1 {
+		t.Fatalf("setup sent %d orders, want 1", n)
+	}
+	h.kalshi.positions = []map[string]any{{"ticker": "EDGE", "position_fp": "-86.00", "market_exposure_dollars": "48.16"}}
+	return h
+}
+
+func TestPositionIsSoldWhenTheBidExceedsTheForecast(t *testing.T) {
+	h := heldNo(t)
+	// NO now bids 0.80, above the 70% forecast.
+	h.kalshi.markets[0].yesBid, h.kalshi.markets[0].yesAsk = "0.1800", "0.2000"
+
+	h.cycle(t)
+	orders := h.kalshi.orders()
+	if len(orders) != 2 {
+		t.Fatalf("sent %d orders, want the buy and one sell", len(orders))
+	}
+	sell := orders[1]
+	if sell["ticker"] != "EDGE" || sell["side"] != "bid" || sell["price"] != "0.2000" || sell["count"] != "86.00" || sell["reduce_only"] != true {
+		t.Errorf("sell body = %v", sell)
+	}
+	fills, err := h.store.LiveFills(context.Background(), "EDGE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fills) != 2 || fills[1].Action != store.ActionSell || fills[1].Filled != 86 || math.Abs(fills[1].CostUSD-68.8) > 1e-6 {
+		t.Errorf("recorded fills = %+v", fills)
+	}
+
+	// Everything the bot bought is sold, so a position still reported on
+	// the market is no longer its to sell.
+	h.cycle(t)
+	if n := len(h.kalshi.orders()); n != 2 {
+		t.Errorf("sent %d orders after selling out, want 2", n)
+	}
+}
+
+func TestPositionIsHeldWhenTheBidOnlyBeatsTheForecastBeforeFees(t *testing.T) {
+	h := heldNo(t)
+	// NO bids 0.71: above the 70% forecast, but not after the fee.
+	h.kalshi.markets[0].yesBid, h.kalshi.markets[0].yesAsk = "0.2700", "0.2900"
+
+	h.cycle(t)
+	if n := len(h.kalshi.orders()); n != 1 {
+		t.Errorf("sent %d orders, want only the original buy", n)
+	}
+}
+
+func TestPositionsTheBotDidNotOpenAreNotSold(t *testing.T) {
+	cfg := testConfig(false)
+	cfg.SellAboveForecast = true
+	h := newHarness(t, cfg, true)
+	h.kalshi.markets = []fakeMarket{liquidMarket("MANUAL")}
+	h.kalshi.positions = []map[string]any{{"ticker": "MANUAL", "position_fp": "10.00", "market_exposure_dollars": "4.80"}}
+	if err := h.store.SaveForecast(context.Background(), store.ForecastRecord{
+		Ticker: "MANUAL", Probability: 0.10, FeeRate: 0.07, EvaluatedAt: testNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.cycle(t)
+	if n := len(h.kalshi.orders()); n != 0 {
+		t.Errorf("sent %d orders, want none", n)
+	}
+}
+
+func withReviews(cfg *config.Config) {
+	cfg.ReviewPositions = true
+	cfg.ReviewIntervalShare = 0.5
+	cfg.ReviewMaxInterval = 7 * 24 * time.Hour
+	cfg.Pricing = budget.Pricing{InputPerMTok: 2, OutputPerMTok: 10, PerSearch: 0.01}
+}
+
+func TestReviewReason(t *testing.T) {
+	cfg := testConfig(false)
+	withReviews(&cfg)
+	b := &Bot{cfg: cfg}
+	day := 24 * time.Hour
+	tests := []struct {
+		name            string
+		age, left       time.Duration
+		failed          bool
+		midThen, midNow float64
+		want            string
+	}{
+		{name: "months out, a day old", age: day, left: 180 * day, want: ""},
+		{name: "months out, at the weekly ceiling", age: 7 * day, left: 180 * day, want: reviewScheduled},
+		{name: "two weeks out, six days old", age: 6 * day, left: 14 * day, want: ""},
+		{name: "two days out, a day old", age: day, left: 2 * day, want: reviewScheduled},
+		{name: "six hours out, two hours old", age: 2 * time.Hour, left: 6 * time.Hour, want: ""},
+		{name: "six hours out, three hours old", age: 3 * time.Hour, left: 6 * time.Hour, want: reviewScheduled},
+		{name: "ninety minutes out uses the one-hour floor", age: time.Hour, left: 90 * time.Minute, want: reviewScheduled},
+		{name: "inside the final hour", age: 5 * time.Hour, left: 30 * time.Minute, want: ""},
+		{name: "price moved on a distant market", age: 2 * time.Hour, left: 180 * day, midThen: 0.40, midNow: 0.47, want: reviewPriceMoved},
+		{name: "price moved within the minimum gap", age: 20 * time.Minute, left: 180 * day, midThen: 0.40, midNow: 0.47, want: ""},
+		{name: "small price move", age: 2 * time.Hour, left: 180 * day, midThen: 0.40, midNow: 0.43, want: ""},
+		{name: "failed forecast is retried", age: 2 * time.Hour, left: 180 * day, failed: true, want: reviewRetry},
+	}
+	for _, tt := range tests {
+		got := b.reviewReason(reviewInput{
+			now: testNow, forecastAt: testNow.Add(-tt.age), failed: tt.failed,
+			expires: testNow.Add(tt.left), midThen: tt.midThen, midNow: tt.midNow,
+		})
+		if got != tt.want {
+			t.Errorf("%s: reason = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestScheduledReviewCanLeadToASale(t *testing.T) {
+	h := heldNo(t, withReviews)
+	// A day later, with a day left, the forecast is due. The new one gives
+	// NO only a 40% chance while NO still bids 0.52.
+	*h.clock = testNow.Add(25 * time.Hour)
+	h.fc.forecasts["EDGE"] = forecast(0.60)
+
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 2 {
+		t.Fatalf("forecaster calls = %v, want the buy and one review", got)
+	}
+	orders := h.kalshi.orders()
+	if len(orders) != 2 || orders[1]["reduce_only"] != true || orders[1]["count"] != "86.00" {
+		t.Errorf("orders = %v, want the buy and a sell of 86", orders)
+	}
+}
+
+func TestPositionIsNotReviewedBeforeItIsDue(t *testing.T) {
+	h := heldNo(t, withReviews)
+	*h.clock = testNow.Add(2 * time.Hour)
+
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 1 {
+		t.Errorf("forecaster calls = %v, want only the original", got)
+	}
+}
+
+func TestSmallPositionIsReviewedOnlyAfterAPriceMove(t *testing.T) {
+	h := heldNo(t, withReviews, func(cfg *config.Config) { cfg.ReviewMinValueMultiple = 1000 })
+	*h.clock = testNow.Add(25 * time.Hour)
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 1 {
+		t.Fatalf("forecaster calls = %v, want no scheduled review of a small position", got)
+	}
+
+	h.kalshi.markets[0].yesBid, h.kalshi.markets[0].yesAsk = "0.3400", "0.3800"
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 2 {
+		t.Errorf("forecaster calls = %v, want a review after the price move", got)
 	}
 }

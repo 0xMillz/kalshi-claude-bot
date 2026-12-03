@@ -199,8 +199,15 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	started := b.now()
 	now := started.UTC()
 
+	var held positionStats
 	if !b.cfg.DryRun {
 		b.reconcileOrders(ctx, now)
+		if b.cfg.SellAboveForecast {
+			var err error
+			if held, err = b.managePositions(ctx, now); err != nil {
+				return err
+			}
+		}
 	}
 	acct, halted, err := b.loadAccount(ctx, now)
 	if err != nil {
@@ -229,6 +236,9 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Reviews of held positions count against the same per-cycle limit.
+	forecastsLeft = max(forecastsLeft-held.reviews, 0)
+	stats.costUSD += held.costUSD
 	pace, err := b.modelPace(ctx, now)
 	if err != nil {
 		return err
@@ -332,6 +342,12 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	}
 	if len(b.cfg.ExcludeCategories) > 0 {
 		attrs = append(attrs, "excluded_by_category", stats.excluded)
+	}
+	if b.cfg.SellAboveForecast && !b.cfg.DryRun {
+		if b.cfg.ReviewPositions {
+			attrs = append(attrs, "position_reviews", held.reviews)
+		}
+		attrs = append(attrs, "sell_orders", held.sold)
 	}
 	if stats.unfunded > 0 {
 		attrs = append(attrs, "on_unfunded_shard", stats.unfunded)
@@ -498,7 +514,9 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 	}
 	for _, o := range unresolved {
 		acct.hold(o.Ticker, o.EventTicker)
-		acct.exposure += o.Price * float64(o.Contracts)
+		if o.Action != store.ActionSell {
+			acct.exposure += o.Price * float64(o.Contracts)
+		}
 	}
 
 	acct.bankroll = math.Min(b.cfg.BankrollUSD, cents(bal.EquityCents()))

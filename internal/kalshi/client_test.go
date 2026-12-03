@@ -407,3 +407,29 @@ func TestTransferBetweenShards(t *testing.T) {
 		t.Error("zero transfer was not refused")
 	}
 }
+
+func TestPlaceSellOrderIsReduceOnlyOnTheOppositeBookSide(t *testing.T) {
+	var bodies []map[string]any
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, `{"order_id":"o","fill_count":"5.00","remaining_count":"0.00","ts_ms":1}`)
+	}), testSigner(t))
+
+	for _, side := range []Side{SideYes, SideNo} {
+		if _, err := c.PlaceSellOrder(context.Background(), SellOrder{Ticker: "T", Side: side, Price: 8000, Contracts: 5, ClientOrderID: "c"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Selling YES at 0.80 is an ask at 0.80; selling NO at 0.80 is a bid on
+	// the YES book at 0.20.
+	for i, want := range []struct{ side, price string }{{"ask", "0.8000"}, {"bid", "0.2000"}} {
+		b := bodies[i]
+		if b["side"] != want.side || b["price"] != want.price || b["count"] != "5.00" ||
+			b["reduce_only"] != true || b["time_in_force"] != "immediate_or_cancel" {
+			t.Errorf("sell body %d = %v", i, b)
+		}
+	}
+}
