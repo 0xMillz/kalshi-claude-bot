@@ -93,10 +93,10 @@ func (b *Bot) review(ctx context.Context, ticker string, side kalshi.Side, contr
 		bid = m.NoBid
 	}
 	value := float64(contracts) * bid.Float()
-	if reason == reviewScheduled && value < b.cfg.ReviewMinValueMultiple*estimate {
-		// A routine look at a small position costs more than it can save.
-		// A price move still gets one.
-		b.log.Debug("position too small for a scheduled review", "ticker", ticker,
+	if value < b.cfg.ReviewMinValueMultiple*estimate {
+		// A review can only lead to a sale, and a sale recovers at most the
+		// position's value at the bid, whatever prompted the review.
+		b.log.Debug("position too small to review", "ticker", ticker, "reason", reason,
 			"value_usd", round2(value), "review_cost_usd", round4(estimate))
 		return false, 0, nil
 	}

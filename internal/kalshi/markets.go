@@ -6,12 +6,22 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 const (
 	MarketStatusActive = "active"
-	MarketTypeBinary   = "binary"
+	// A market's result is final in these statuses. "disputed" is left out:
+	// the result shown then may still change.
+	MarketStatusDetermined = "determined"
+	MarketStatusAmended    = "amended"
+	MarketStatusFinalized  = "finalized"
+
+	// tickersPerRequest keeps a tickers filter well inside URL length limits.
+	tickersPerRequest = 100
+	MarketTypeBinary  = "binary"
 
 	FeeTypeFlat = "flat"
 )
@@ -51,6 +61,20 @@ type Market struct {
 	MVECollectionTicker string `json:"mve_collection_ticker"`
 	// ExchangeIndex is the matching-engine shard the market trades on.
 	ExchangeIndex int `json:"exchange_index"`
+
+	// Result is "yes" or "no" once the market is determined, and empty
+	// before then.
+	Result       string `json:"result"`
+	SettlementTS Time   `json:"settlement_ts"`
+}
+
+// Resolved reports whether the market has a final yes-or-no result.
+func (m Market) Resolved() bool {
+	switch m.Status {
+	case MarketStatusDetermined, MarketStatusAmended, MarketStatusFinalized:
+		return m.Result == "yes" || m.Result == "no"
+	}
+	return false
 }
 
 type SettlementSource struct {
@@ -73,6 +97,7 @@ type Series struct {
 	Ticker            string             `json:"ticker"`
 	Title             string             `json:"title"`
 	Category          string             `json:"category"`
+	Tags              []string           `json:"tags"`
 	Frequency         string             `json:"frequency"`
 	SettlementSources []SettlementSource `json:"settlement_sources"`
 	FeeType           string             `json:"fee_type"`
@@ -218,6 +243,30 @@ func (c *Client) GetOrderbook(ctx context.Context, ticker string, depth int) (Or
 	}
 	err := c.do(ctx, request{method: http.MethodGet, path: "/markets/" + ticker + "/orderbook", query: q, idempotent: true}, &out)
 	return out.Orderbook, err
+}
+
+// MarketsByTicker fetches the named markets in any status. Tickers Kalshi no
+// longer serves from its live data set are absent from the result.
+func (c *Client) MarketsByTicker(ctx context.Context, tickers []string) ([]Market, error) {
+	var all []Market
+	for chunk := range slices.Chunk(tickers, tickersPerRequest) {
+		q := url.Values{"tickers": {strings.Join(chunk, ",")}, "limit": {"1000"}}
+		for {
+			var out struct {
+				Markets []Market `json:"markets"`
+				Cursor  string   `json:"cursor"`
+			}
+			if err := c.do(ctx, request{method: http.MethodGet, path: "/markets", query: q, idempotent: true}, &out); err != nil {
+				return all, err
+			}
+			all = append(all, out.Markets...)
+			if out.Cursor == "" || len(out.Markets) == 0 {
+				break
+			}
+			q.Set("cursor", out.Cursor)
+		}
+	}
+	return all, nil
 }
 
 func (c *Client) GetMarket(ctx context.Context, ticker string) (Market, error) {

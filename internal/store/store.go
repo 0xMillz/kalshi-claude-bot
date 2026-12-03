@@ -58,6 +58,15 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE INDEX IF NOT EXISTS orders_ticker_time ON orders (ticker, created_at);
 CREATE INDEX IF NOT EXISTS orders_status ON orders (status);
 
+CREATE TABLE IF NOT EXISTS outcomes (
+	ticker      TEXT    PRIMARY KEY,
+	result      TEXT    NOT NULL,
+	title       TEXT    NOT NULL DEFAULT '',
+	category    TEXT    NOT NULL DEFAULT '',
+	settled_at  INTEGER NOT NULL DEFAULT 0,
+	recorded_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS daily_equity (
 	day         TEXT    PRIMARY KEY,
 	start_cents INTEGER NOT NULL,
@@ -357,6 +366,167 @@ func (s *Store) OrdersSince(ctx context.Context, t time.Time, dryRun bool) ([]Or
 // They stand in for positions when no real account is involved.
 func (s *Store) OpenPaperOrders(ctx context.Context, now time.Time) ([]OrderRecord, error) {
 	return s.queryOrders(ctx, "dry_run = 1 AND closes_at > ?", now.Unix())
+}
+
+const (
+	ResultYes = "yes"
+	ResultNo  = "no"
+)
+
+// Outcome is how a market the bot forecast or traded was resolved.
+type Outcome struct {
+	Ticker string
+	// Result is ResultYes or ResultNo.
+	Result     string
+	Title      string
+	Category   string
+	SettledAt  time.Time
+	RecordedAt time.Time
+}
+
+func (s *Store) SaveOutcome(ctx context.Context, o Outcome) error {
+	var settled int64
+	if !o.SettledAt.IsZero() {
+		settled = o.SettledAt.Unix()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO outcomes (ticker, result, title, category, settled_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (ticker) DO UPDATE SET result = excluded.result, title = excluded.title,
+			category = excluded.category, settled_at = excluded.settled_at, recorded_at = excluded.recorded_at`,
+		o.Ticker, o.Result, o.Title, o.Category, settled, o.RecordedAt.Unix())
+	if err != nil {
+		return fmt.Errorf("store: save outcome: %w", err)
+	}
+	return nil
+}
+
+// UnresolvedMarket is a market with a usable forecast or an order but no
+// recorded outcome.
+type UnresolvedMarket struct {
+	Ticker      string
+	EventTicker string
+}
+
+func (s *Store) UnresolvedMarkets(ctx context.Context) ([]UnresolvedMarket, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT ticker, MAX(event_ticker) FROM (
+			SELECT ticker, event_ticker FROM forecasts WHERE error = ''
+			UNION ALL
+			SELECT ticker, event_ticker FROM orders
+		)
+		WHERE ticker NOT IN (SELECT ticker FROM outcomes)
+		GROUP BY ticker ORDER BY ticker`)
+	if err != nil {
+		return nil, fmt.Errorf("store: unresolved markets: %w", err)
+	}
+	defer rows.Close()
+	var out []UnresolvedMarket
+	for rows.Next() {
+		var m UnresolvedMarket
+		if err := rows.Scan(&m.Ticker, &m.EventTicker); err != nil {
+			return nil, fmt.Errorf("store: scan unresolved market: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ResolvedForecast is a successful forecast of a market whose outcome is
+// known.
+type ResolvedForecast struct {
+	ForecastRecord
+	Outcome Outcome
+}
+
+// ResolvedForecasts returns every successful forecast of a resolved market,
+// oldest first.
+func (s *Store) ResolvedForecasts(ctx context.Context) ([]ResolvedForecast, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT f.ticker, f.event_ticker, f.model, f.probability, f.settlement_risk, f.confidence, f.yes_mid,
+			f.evaluated_at, o.result, o.title, o.category, o.settled_at
+		FROM forecasts f JOIN outcomes o ON o.ticker = f.ticker
+		WHERE f.error = '' ORDER BY f.evaluated_at, f.id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: resolved forecasts: %w", err)
+	}
+	defer rows.Close()
+	var out []ResolvedForecast
+	for rows.Next() {
+		var (
+			r           ResolvedForecast
+			at, settled int64
+		)
+		if err := rows.Scan(&r.Ticker, &r.EventTicker, &r.Model, &r.Probability, &r.SettlementRisk, &r.Confidence,
+			&r.YesMid, &at, &r.Outcome.Result, &r.Outcome.Title, &r.Outcome.Category, &settled); err != nil {
+			return nil, fmt.Errorf("store: scan resolved forecast: %w", err)
+		}
+		r.EvaluatedAt = time.Unix(at, 0).UTC()
+		r.Outcome.Ticker = r.Ticker
+		if settled > 0 {
+			r.Outcome.SettledAt = time.Unix(settled, 0).UTC()
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ResolvedOrder is an order that traded on a market whose outcome is known.
+type ResolvedOrder struct {
+	OrderRecord
+	Result string
+}
+
+// ResolvedOrders returns live and paper orders that traded at least one
+// contract on a resolved market.
+func (s *Store) ResolvedOrders(ctx context.Context) ([]ResolvedOrder, error) {
+	orders, err := s.queryOrders(ctx, "filled > 0 AND ticker IN (SELECT ticker FROM outcomes)")
+	if err != nil {
+		return nil, err
+	}
+	results := make(map[string]string)
+	rows, err := s.db.QueryContext(ctx, `SELECT ticker, result FROM outcomes`)
+	if err != nil {
+		return nil, fmt.Errorf("store: outcomes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ticker, result string
+		if err := rows.Scan(&ticker, &result); err != nil {
+			return nil, fmt.Errorf("store: scan outcome: %w", err)
+		}
+		results[ticker] = result
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]ResolvedOrder, len(orders))
+	for i, o := range orders {
+		out[i] = ResolvedOrder{OrderRecord: o, Result: results[o.Ticker]}
+	}
+	return out, nil
+}
+
+// Totals counts what the store holds, resolved or not.
+type Totals struct {
+	Forecasts       int
+	ForecastMarkets int
+	FirstForecast   time.Time
+	LastForecast    time.Time
+}
+
+func (s *Store) Totals(ctx context.Context) (Totals, error) {
+	var t Totals
+	var first, last sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*), COUNT(DISTINCT ticker), MIN(evaluated_at), MAX(evaluated_at) FROM forecasts WHERE error = ''`).
+		Scan(&t.Forecasts, &t.ForecastMarkets, &first, &last)
+	if err != nil {
+		return t, fmt.Errorf("store: totals: %w", err)
+	}
+	if first.Valid {
+		t.FirstForecast, t.LastForecast = time.Unix(first.Int64, 0).UTC(), time.Unix(last.Int64, 0).UTC()
+	}
+	return t, nil
 }
 
 // DayEquity is the account equity baseline for one UTC day.

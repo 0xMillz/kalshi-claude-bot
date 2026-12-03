@@ -189,10 +189,31 @@ A position is reviewed when either of these is true:
 - **Price move:** the YES mid has moved more than `STALE_PRICE_MOVE_CENTS` since the forecast.
 
 Reviews are at least an hour apart, stop inside `MIN_HOURS_TO_EXPIRY` of settlement, and are
-retried after an hour if the forecast failed. A scheduled review is skipped when the position is
-worth less than `REVIEW_MIN_VALUE_MULTIPLE` times the cost of a forecast; a price move still gets
-one. Reviews run before new markets are forecast, draw on the same daily limit and monthly budget,
+retried after an hour if the forecast failed. A review is skipped, whatever prompted it, when the
+position is worth less at the bid than `REVIEW_MIN_VALUE_MULTIPLE` times the cost of a forecast: a
+review can only lead to a sale, and a sale recovers at most that value. Reviews run before new markets are forecast, draw on the same daily limit and monthly budget,
 and take at most half of `MAX_FORECASTS_PER_CYCLE`.
+
+## Scoring the forecasts
+
+```sh
+go run ./cmd/bot -report > report.md
+```
+
+This places no orders and calls no model. It asks Kalshi how every market the bot has forecast or
+traded resolved, stores the results, and prints a Markdown report:
+
+- **Model against the market.** Brier score and log loss of the model's probability and of the YES
+  mid price at the moment of the forecast, with a 95% interval on the difference. This is the
+  number that says whether the forecasts carry any edge: the bot only makes money if the model is
+  better than the price it trades against.
+- **Calibration.** How often markets given, say, 20 to 40% resolved YES.
+- **By category.**
+- **Trading.** Profit on resolved markets, live and paper separately, after fees.
+
+Each market counts once, on its first forecast. A running bot also records outcomes hourly, so
+results are kept even after Kalshi archives a market. With fewer than 100 resolved markets the
+report says so, and its figures should not be read as evidence either way.
 
 ## The decision in detail
 
@@ -233,7 +254,8 @@ A trade is skipped when:
 - the gross edge exceeds `MAX_EDGE` (a 30-point disagreement with a liquid market usually means the
   model is missing news, not that it found free money);
 - the spread, time to expiry, or volume limits fail;
-- there is no size at the ask, no cash, or no room under `MAX_TOTAL_EXPOSURE_PCT`;
+- there is no size at the ask, no cash, or no room under `MAX_TOTAL_EXPOSURE_PCT` or
+  `MAX_RELATED_EXPOSURE_PCT`;
 - the bot already holds the market, or any market in the same event.
 
 ## Forecasting
@@ -320,7 +342,12 @@ sqlite3 kalshi-bot.db "select date(evaluated_at,'unixepoch') day, count(*) forec
   forecast can produce at most one order per side. The ID is written to SQLite before the request
   is sent, so a crash mid-request leaves a record to reconcile.
 - **Exposure caps** per position (`MAX_BET_PCT`), across the portfolio (`MAX_TOTAL_EXPOSURE_PCT`),
-  and one position per event.
+  across related markets (`MAX_RELATED_EXPOSURE_PCT`), and one position per event.
+- **Related markets** are those in the same series or in series sharing one of Kalshi's tags.
+  The daily, yearly and barrier bitcoin markets are separate events, but all carry the `BTC` tag,
+  so one price move hits them together. Tags are Kalshi's and some are broad (`Crypto`, `Trump`,
+  `Hourly`), so the cap sometimes groups markets that are only loosely linked. A market whose
+  group is full is skipped before it is forecast.
 - **Graceful shutdown.** SIGINT or SIGTERM stops the loop; an order already in flight is allowed to
   finish so its outcome is recorded.
 
@@ -350,7 +377,7 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `REVIEW_POSITIONS` | `false` | Re-forecast held positions so the sell rule uses a current estimate. Needs `SELL_ABOVE_FORECAST=true`. See "Exits" |
 | `REVIEW_INTERVAL_SHARE` | `0.5` | A review is due when the forecast's age reaches this share of the time left to settlement |
 | `REVIEW_MAX_INTERVAL_DAYS` | `7` | Longest gap between scheduled reviews |
-| `REVIEW_MIN_VALUE_MULTIPLE` | `10` | Skip a scheduled review of a position worth less than this many forecasts' cost. `0` disables |
+| `REVIEW_MIN_VALUE_MULTIPLE` | `10` | Skip a review of a position worth less than this many forecasts' cost. `0` disables |
 | `MONTHLY_BUDGET_USD` | `0` | Model spend to pace evenly over the calendar month; `0` turns pacing off |
 | `LOG_FORMAT` | `auto` | `pretty`, `text` (logfmt) or `json`. `auto` is `pretty` on a terminal and `text` when output is redirected |
 

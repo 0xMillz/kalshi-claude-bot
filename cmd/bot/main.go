@@ -30,6 +30,7 @@ func main() {
 func run() error {
 	envFile := flag.String("env", ".env", "file of KEY=VALUE settings to load; variables already set in the environment win")
 	once := flag.Bool("once", false, "run a single cycle and exit")
+	reportOnly := flag.Bool("report", false, "print a Markdown report scoring past forecasts against how their markets resolved, then exit")
 	flag.Parse()
 
 	if err := config.LoadDotEnv(*envFile); err != nil {
@@ -70,8 +71,11 @@ func run() error {
 		MaxSearches: cfg.ClaudeMaxSearches,
 	})
 
-	logStartup(logger, cfg, client)
 	b := bot.New(cfg, client, fc, st, logger)
+	if *reportOnly {
+		return b.Report(ctx, os.Stdout)
+	}
+	logStartup(logger, cfg, client)
 	if err := b.Preflight(ctx); err != nil {
 		return err
 	}

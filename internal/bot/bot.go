@@ -39,6 +39,10 @@ const (
 	reconcileMinAge  = 30 * time.Second
 	reconcileGiveUp  = 10 * time.Minute
 	reconcilePageLen = 200
+	// minRelatedRoomUSD is the room under the related-markets cap below
+	// which a group counts as full. Less than this buys under one contract
+	// at most prices.
+	minRelatedRoomUSD = 1.0
 )
 
 type Bot struct {
@@ -53,8 +57,13 @@ type Bot struct {
 	// is in flight. Kalshi allows one balance read per second.
 	transferPoll time.Duration
 
+	outcomesCheckedAt time.Time
+
 	events map[string]cached[kalshi.Event]
 	series map[string]cached[kalshi.Series]
+	// eventOf maps a market ticker to its event, for positions, which the
+	// exchange reports by market only.
+	eventOf map[string]string
 }
 
 type cached[T any] struct {
@@ -84,6 +93,7 @@ func New(cfg config.Config, client *kalshi.Client, fc forecaster.Forecaster, st 
 		transferPoll: time.Second,
 		events:       make(map[string]cached[kalshi.Event]),
 		series:       make(map[string]cached[kalshi.Series]),
+		eventOf:      make(map[string]string),
 	}
 }
 
@@ -142,8 +152,13 @@ type account struct {
 	shardCash map[int]float64
 	// pooled means cash on any shard can fund any order, because the bot
 	// moves it where it is needed.
-	pooled      bool
-	exposure    float64
+	pooled   bool
+	exposure float64
+	// related is exposure by group of markets that tend to move together.
+	related map[string]float64
+	// ungrouped is exposure whose groups could not be looked up. It counts
+	// against every group so the cap errs toward holding back.
+	ungrouped   float64
 	heldTickers map[string]bool
 	heldEvents  map[string]bool
 	cooldown    map[string]bool
@@ -176,6 +191,21 @@ func (a *account) spend(shard int, usd float64) {
 	}
 }
 
+func (a *account) relatedExposure(groups []string) float64 {
+	var most float64
+	for _, g := range groups {
+		most = math.Max(most, a.related[g])
+	}
+	return most + a.ungrouped
+}
+
+func (a *account) expose(groups []string, usd float64) {
+	a.exposure += usd
+	for _, g := range groups {
+		a.related[g] += usd
+	}
+}
+
 func (a *account) hold(ticker, eventTicker string) {
 	a.heldTickers[ticker] = true
 	if eventTicker != "" {
@@ -189,6 +219,8 @@ type cycleStats struct {
 	deferred int
 	// excluded counts candidates in a category listed in EXCLUDE_CATEGORIES.
 	excluded int
+	// relatedCapped counts candidates whose group is at MAX_RELATED_EXPOSURE_PCT.
+	relatedCapped int
 	// unfunded counts candidates on an exchange shard holding no cash.
 	unfunded int
 	costUSD  float64
@@ -199,6 +231,7 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	started := b.now()
 	now := started.UTC()
 
+	b.updateOutcomesIfDue(ctx, now)
 	var held positionStats
 	if !b.cfg.DryRun {
 		b.reconcileOrders(ctx, now)
@@ -285,6 +318,24 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 			}
 		}
 
+		var groups []string
+		if b.cfg.MaxRelatedExposurePct > 0 {
+			groups, err = b.relatedGroups(ctx, m.EventTicker, now)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				b.log.Warn("could not look up related markets; skipping", "ticker", m.Ticker, "error", err)
+				continue
+			}
+			// Checked before forecasting: a forecast for a market the cap
+			// rules out is money spent on nothing.
+			if b.relatedBudget(acct, groups) < minRelatedRoomUSD {
+				stats.relatedCapped++
+				continue
+			}
+		}
+
 		rec, fresh, err := b.cachedForecast(ctx, m, now)
 		if err != nil {
 			return err
@@ -330,7 +381,7 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 		if rec.Error != "" {
 			continue
 		}
-		if b.consider(ctx, m, rec, acct, now) {
+		if b.consider(ctx, m, rec, acct, groups, now) {
 			stats.orders++
 		}
 	}
@@ -342,6 +393,9 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	}
 	if len(b.cfg.ExcludeCategories) > 0 {
 		attrs = append(attrs, "excluded_by_category", stats.excluded)
+	}
+	if b.cfg.MaxRelatedExposurePct > 0 {
+		attrs = append(attrs, "at_related_cap", stats.relatedCapped)
 	}
 	if b.cfg.SellAboveForecast && !b.cfg.DryRun {
 		if b.cfg.ReviewPositions {
@@ -445,6 +499,7 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 		heldTickers: make(map[string]bool),
 		heldEvents:  make(map[string]bool),
 		cooldown:    make(map[string]bool),
+		related:     make(map[string]float64),
 	}
 	if b.cfg.OrderCooldown > 0 {
 		recent, err := b.store.OrdersSince(ctx, now.Add(-b.cfg.OrderCooldown), b.cfg.DryRun)
@@ -463,7 +518,7 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 		}
 		for _, o := range paper {
 			acct.hold(o.Ticker, o.EventTicker)
-			acct.exposure += o.CostUSD + o.FeeUSD
+			b.exposeHeld(ctx, acct, o.Ticker, o.EventTicker, o.CostUSD+o.FeeUSD, now)
 		}
 		acct.bankroll = b.cfg.BankrollUSD
 		acct.cash = acct.bankroll - acct.exposure
@@ -509,7 +564,7 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 	for _, p := range positions.Markets {
 		if p.Position != 0 {
 			acct.heldTickers[p.Ticker] = true
-			acct.exposure += float64(p.MarketExposure)
+			b.exposeHeld(ctx, acct, p.Ticker, "", float64(p.MarketExposure), now)
 		}
 	}
 	for _, e := range positions.Events {
@@ -525,7 +580,7 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 	for _, o := range unresolved {
 		acct.hold(o.Ticker, o.EventTicker)
 		if o.Action != store.ActionSell {
-			acct.exposure += o.Price * float64(o.Contracts)
+			b.exposeHeld(ctx, acct, o.Ticker, o.EventTicker, o.Price*float64(o.Contracts), now)
 		}
 	}
 
@@ -734,6 +789,62 @@ func (b *Bot) metadata(ctx context.Context, m kalshi.Market, now time.Time) (mar
 	return meta, nil
 }
 
+// relatedGroups names the sets of markets likely to move with this event's:
+// its own series, and every series sharing one of that series' tags. Kalshi
+// tags the daily, yearly and barrier bitcoin series alike with "BTC", for
+// example, though each is a separate series and event.
+func (b *Bot) relatedGroups(ctx context.Context, eventTicker string, now time.Time) ([]string, error) {
+	meta, err := b.metadata(ctx, kalshi.Market{EventTicker: eventTicker}, now)
+	if err != nil {
+		return nil, err
+	}
+	groups := []string{"series:" + meta.series.Ticker}
+	for _, tag := range meta.series.Tags {
+		groups = append(groups, "tag:"+strings.ToLower(tag))
+	}
+	return groups, nil
+}
+
+// relatedBudget is what a new position in these groups may cost.
+func (b *Bot) relatedBudget(acct *account, groups []string) float64 {
+	if b.cfg.MaxRelatedExposurePct <= 0 {
+		return math.Inf(1)
+	}
+	return acct.bankroll*b.cfg.MaxRelatedExposurePct - acct.relatedExposure(groups)
+}
+
+// exposeHeld adds an existing position's cost to the account. eventTicker
+// may be empty, in which case it is looked up from the market.
+func (b *Bot) exposeHeld(ctx context.Context, acct *account, ticker, eventTicker string, usd float64, now time.Time) {
+	if b.cfg.MaxRelatedExposurePct <= 0 {
+		acct.exposure += usd
+		return
+	}
+	groups, err := b.heldGroups(ctx, ticker, eventTicker, now)
+	if err != nil {
+		b.log.Warn("could not look up a held position's related markets; counting it against every group", "ticker", ticker, "error", err)
+		acct.exposure += usd
+		acct.ungrouped += usd
+		return
+	}
+	acct.expose(groups, usd)
+}
+
+func (b *Bot) heldGroups(ctx context.Context, ticker, eventTicker string, now time.Time) ([]string, error) {
+	if eventTicker == "" {
+		eventTicker = b.eventOf[ticker]
+	}
+	if eventTicker == "" {
+		m, err := b.client.GetMarket(ctx, ticker)
+		if err != nil {
+			return nil, fmt.Errorf("get market %s: %w", ticker, err)
+		}
+		eventTicker = m.EventTicker
+		b.eventOf[ticker] = eventTicker
+	}
+	return b.relatedGroups(ctx, eventTicker, now)
+}
+
 // inExcludedCategory checks the market's series against EXCLUDE_CATEGORIES.
 // The market listing carries no category, so this costs an event and a series
 // lookup the first time each is seen.
@@ -871,7 +982,7 @@ func bookQuote(ob kalshi.Orderbook) (q strategy.Quote, yesAsk, noAsk kalshi.Leve
 
 // consider decides whether to trade a market given its forecast, and places
 // the order if so. It reports whether an order was recorded.
-func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastRecord, acct *account, now time.Time) bool {
+func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastRecord, acct *account, groups []string, now time.Time) bool {
 	in := strategy.Input{
 		Probability:    rec.Probability,
 		HighRisk:       rec.SettlementRisk == string(forecaster.High),
@@ -880,7 +991,7 @@ func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastR
 		FeeRate:        rec.FeeRate,
 		Bankroll:       acct.bankroll,
 		AvailableCash:  acct.cashOn(m.ExchangeIndex),
-		ExposureBudget: acct.exposureBudget(b.cfg.MaxTotalExposurePct),
+		ExposureBudget: math.Min(acct.exposureBudget(b.cfg.MaxTotalExposurePct), b.relatedBudget(acct, groups)),
 	}
 
 	// The listing quote can lag by seconds but costs nothing, so it screens
@@ -908,10 +1019,10 @@ func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastR
 	if d.Side == strategy.No {
 		price = noAsk.Price
 	}
-	return b.execute(ctx, m, rec, d, price, acct, now)
+	return b.execute(ctx, m, rec, d, price, acct, groups, now)
 }
 
-func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRecord, d strategy.Decision, price kalshi.Price, acct *account, now time.Time) bool {
+func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRecord, d strategy.Decision, price kalshi.Price, acct *account, groups []string, now time.Time) bool {
 	order := kalshi.BuyOrder{
 		Ticker:    m.Ticker,
 		Side:      kalshi.Side(d.Side),
@@ -954,7 +1065,7 @@ func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRe
 		b.log.Info("DRY RUN: would place order", attrs...)
 		acct.hold(m.Ticker, m.EventTicker)
 		acct.spend(m.ExchangeIndex, d.Cost())
-		acct.exposure += d.Cost()
+		acct.expose(groups, d.Cost())
 		return true
 	}
 
@@ -979,7 +1090,7 @@ func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRe
 	switch {
 	case errors.Is(err, kalshi.ErrOutcomeUnknown):
 		update.Status, update.Error = store.OrderUnknown, err.Error()
-		acct.exposure += d.Cost()
+		acct.expose(groups, d.Cost())
 		b.log.Error("order outcome unknown; it will be reconciled on the next cycle", append(attrs, "error", err)...)
 	case err != nil:
 		update.Status, update.Error = store.OrderRejected, err.Error()
@@ -1000,7 +1111,7 @@ func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRe
 		update.FeeUSD = filled * float64(res.AverageFeePaid)
 		update.Status = fillStatus(filled, d.Contracts)
 		acct.spend(m.ExchangeIndex, update.CostUSD+update.FeeUSD)
-		acct.exposure += update.CostUSD
+		acct.expose(groups, update.CostUSD)
 		b.log.Info("order placed", append(attrs, "order_id", res.OrderID, "status", update.Status,
 			"filled", filled, "fill_cost_usd", round2(update.CostUSD), "fill_fee_usd", round4(update.FeeUSD))...)
 	}

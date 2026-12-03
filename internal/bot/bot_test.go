@@ -35,13 +35,19 @@ type fakeMarket struct {
 	volume24h      string
 	expires        time.Time
 	shard          int
+	// result, when set, makes the market finalized with that outcome.
+	result string
 }
 
 func (m fakeMarket) json() map[string]any {
 	bid, _ := kalshi.ParsePrice(m.yesBid)
 	ask, _ := kalshi.ParsePrice(m.yesAsk)
+	status := "active"
+	if m.result != "" {
+		status = "finalized"
+	}
 	return map[string]any{
-		"ticker": m.ticker, "event_ticker": m.event, "market_type": "binary", "status": "active",
+		"ticker": m.ticker, "event_ticker": m.event, "market_type": "binary", "status": status, "result": m.result,
 		"title": "Will " + m.ticker + " happen?", "yes_sub_title": "Yes",
 		"rules_primary":            "Resolves Yes if it happens.",
 		"close_time":               m.expires.Add(72 * time.Hour).Format(time.RFC3339),
@@ -74,6 +80,8 @@ type fakeKalshi struct {
 	unsignedHits []string
 	// sportsEvents are served as belonging to a series in the Sports category.
 	sportsEvents map[string]bool
+	// eventTags gives an event a series of its own carrying these tags.
+	eventTags map[string][]string
 }
 
 func (f *fakeKalshi) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -118,12 +126,18 @@ func (f *fakeKalshi) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.sportsEvents[event] {
 			series = "SPORT"
 		}
+		if _, ok := f.eventTags[event]; ok {
+			series = "SER-" + event
+		}
 		reply(map[string]any{"event": map[string]any{
 			"event_ticker": event, "series_ticker": series, "title": "The event",
 			"settlement_sources": []map[string]string{{"name": "Official source", "url": "https://example.test"}},
 		}})
 	case path == "/series/SER":
 		reply(map[string]any{"series": map[string]any{"ticker": "SER", "title": "The series", "category": "Test", "fee_type": "quadratic", "fee_multiplier": 1}})
+	case f.eventTags[strings.TrimPrefix(path, "/series/SER-")] != nil:
+		reply(map[string]any{"series": map[string]any{"ticker": strings.TrimPrefix(path, "/series/"), "title": "The series", "category": "Test",
+			"tags": f.eventTags[strings.TrimPrefix(path, "/series/SER-")], "fee_type": "quadratic", "fee_multiplier": 1}})
 	case path == "/series/SPORT":
 		reply(map[string]any{"series": map[string]any{"ticker": "SPORT", "title": "The league", "category": "Sports", "fee_type": "quadratic", "fee_multiplier": 1}})
 	case path == "/portfolio/balance":
@@ -607,6 +621,52 @@ func TestExposureLimitStopsNewPositions(t *testing.T) {
 	}
 }
 
+func TestRelatedMarketsShareOneExposureCap(t *testing.T) {
+	cfg := testConfig(true)
+	// A full position is 5% of bankroll, so 7% leaves a second related
+	// market only the remainder and a third nothing.
+	cfg.MaxRelatedExposurePct = 0.07
+	h := newHarness(t, cfg, false)
+	h.kalshi.markets = []fakeMarket{liquidMarket("BTC-DAILY"), liquidMarket("BTC-YEARLY"), liquidMarket("BTC-BARRIER"), liquidMarket("RAIN")}
+	h.kalshi.eventTags = map[string][]string{
+		"EV-BTC-DAILY":   {"Crypto", "Hourly", "BTC"},
+		"EV-BTC-YEARLY":  {"Crypto", "BTC"},
+		"EV-BTC-BARRIER": {"btc"},
+		"EV-RAIN":        {"Weather"},
+	}
+	for _, m := range h.kalshi.markets {
+		h.fc.forecasts[m.ticker] = forecast(0.30)
+	}
+
+	h.cycle(t)
+
+	paper, _ := h.store.OpenPaperOrders(context.Background(), testNow)
+	cost := make(map[string]float64)
+	var btc float64
+	for _, o := range paper {
+		cost[o.Ticker] = o.CostUSD + o.FeeUSD
+		if strings.HasPrefix(o.Ticker, "BTC-") {
+			btc += o.CostUSD + o.FeeUSD
+		}
+	}
+	if btc > 70+1e-6 || btc < 60 {
+		t.Errorf("bitcoin exposure = $%.2f across %v, want it filled up to the $70 cap", btc, cost)
+	}
+	if cost["RAIN"] < 40 {
+		t.Errorf("unrelated market got $%.2f, want a full position", cost["RAIN"])
+	}
+	if got := h.fc.called(); len(got) != 3 {
+		t.Errorf("forecaster calls = %v, want none for the market the cap already rules out", got)
+	}
+
+	// The cap also holds against positions carried into a later cycle.
+	*h.clock = testNow.Add(25 * time.Hour)
+	h.cycle(t)
+	if later, _ := h.store.OpenPaperOrders(context.Background(), *h.clock); len(later) != len(paper) {
+		t.Errorf("open orders went from %d to %d, want no new related position", len(paper), len(later))
+	}
+}
+
 func TestOneOrderPerEventPerCycle(t *testing.T) {
 	h := newHarness(t, testConfig(true), false)
 	a, b := liquidMarket("STRIKE-A"), liquidMarket("STRIKE-B")
@@ -980,7 +1040,7 @@ func TestPositionIsNotReviewedBeforeItIsDue(t *testing.T) {
 	}
 }
 
-func TestSmallPositionIsReviewedOnlyAfterAPriceMove(t *testing.T) {
+func TestSmallPositionIsNotReviewed(t *testing.T) {
 	h := heldNo(t, withReviews, func(cfg *config.Config) { cfg.ReviewMinValueMultiple = 1000 })
 	*h.clock = testNow.Add(25 * time.Hour)
 	h.cycle(t)
@@ -989,6 +1049,17 @@ func TestSmallPositionIsReviewedOnlyAfterAPriceMove(t *testing.T) {
 	}
 
 	h.kalshi.markets[0].yesBid, h.kalshi.markets[0].yesAsk = "0.3400", "0.3800"
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 1 {
+		t.Errorf("forecaster calls = %v, want no review of a small position after a price move either", got)
+	}
+}
+
+func TestPriceMoveReviewsAPositionWorthReviewing(t *testing.T) {
+	h := heldNo(t, withReviews)
+	*h.clock = testNow.Add(2 * time.Hour)
+	h.kalshi.markets[0].yesBid, h.kalshi.markets[0].yesAsk = "0.3400", "0.3800"
+
 	h.cycle(t)
 	if got := h.fc.called(); len(got) != 2 {
 		t.Errorf("forecaster calls = %v, want a review after the price move", got)
@@ -1026,5 +1097,38 @@ func TestDepositsAndWithdrawalsAreNotProfitOrLoss(t *testing.T) {
 	h.cycle(t)
 	if n := len(h.fc.called()); n != 2 {
 		t.Errorf("forecasts = %d, want 2: a deposit hid a loss past the limit", n)
+	}
+}
+
+func TestReportScoresForecastsOnceTheirMarketsResolve(t *testing.T) {
+	h := newHarness(t, testConfig(false), true)
+	h.kalshi.markets = []fakeMarket{liquidMarket("EDGE"), liquidMarket("FAIR")}
+	h.fc.forecasts["EDGE"] = forecast(0.30)
+	h.fc.forecasts["FAIR"] = forecast(0.46)
+	h.cycle(t)
+
+	var out strings.Builder
+	if err := h.bot.Report(context.Background(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "nothing to score") {
+		t.Fatalf("report before any market resolved:\n%s", out.String())
+	}
+
+	// EDGE resolves NO: the 30% forecast beat the 46% mid, and the 86 NO
+	// contracts bought at 0.56 pay out.
+	h.kalshi.markets[0].result = "no"
+	out.Reset()
+	if err := h.bot.Report(context.Background(), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"1 of 2", "| Brier score | 0.0900 | 0.2116 |", "| Test | 1 |", "| Live | 1 | 1 | $49.65 | +$36.35 |"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("report is missing %q:\n%s", want, out.String())
+		}
+	}
+
+	if n, err := h.bot.UpdateOutcomes(context.Background()); err != nil || n != 0 {
+		t.Errorf("second update recorded %d outcomes, err %v; want none", n, err)
 	}
 }

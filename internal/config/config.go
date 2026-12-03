@@ -39,8 +39,11 @@ type Config struct {
 	KellyFraction       float64
 	MaxBetPct           float64
 	MaxTotalExposurePct float64
-	MaxDailyLossUSD     float64
-	TakerFeeRate        float64
+	// MaxRelatedExposurePct caps the cost basis of positions whose series
+	// share a tag, as a fraction of bankroll. Zero disables the cap.
+	MaxRelatedExposurePct float64
+	MaxDailyLossUSD       float64
+	TakerFeeRate          float64
 
 	MaxSpread       float64
 	MinTimeToExpiry time.Duration
@@ -74,8 +77,8 @@ type Config struct {
 	// this share of the time left to settlement, up to ReviewMaxInterval.
 	ReviewIntervalShare float64
 	ReviewMaxInterval   time.Duration
-	// ReviewMinValueMultiple skips a scheduled review of a position worth
-	// less than this many times what a forecast costs. Zero disables it.
+	// ReviewMinValueMultiple skips a review of a position worth less than
+	// this many times what a forecast costs. Zero disables it.
 	ReviewMinValueMultiple float64
 	DBPath                 string
 	LogLevel               slog.Level
@@ -109,14 +112,15 @@ func Load() (Config, error) {
 			PerSearch:     r.float("WEB_SEARCH_USD_PER_1000", 10) / 1000,
 		},
 
-		BankrollUSD:         r.float("BANKROLL_USD", 100),
-		MinEdge:             r.float("MIN_EDGE", 0.05),
-		MaxEdge:             r.float("MAX_EDGE", 0.30),
-		KellyFraction:       r.float("KELLY_FRACTION", 0.25),
-		MaxBetPct:           r.float("MAX_BET_PCT", 0.02),
-		MaxTotalExposurePct: r.float("MAX_TOTAL_EXPOSURE_PCT", 0.50),
-		MaxDailyLossUSD:     r.float("MAX_DAILY_LOSS_USD", 10),
-		TakerFeeRate:        r.float("TAKER_FEE_RATE", 0.07),
+		BankrollUSD:           r.float("BANKROLL_USD", 100),
+		MinEdge:               r.float("MIN_EDGE", 0.05),
+		MaxEdge:               r.float("MAX_EDGE", 0.30),
+		KellyFraction:         r.float("KELLY_FRACTION", 0.25),
+		MaxBetPct:             r.float("MAX_BET_PCT", 0.02),
+		MaxTotalExposurePct:   r.float("MAX_TOTAL_EXPOSURE_PCT", 0.50),
+		MaxRelatedExposurePct: r.float("MAX_RELATED_EXPOSURE_PCT", 0.10),
+		MaxDailyLossUSD:       r.float("MAX_DAILY_LOSS_USD", 10),
+		TakerFeeRate:          r.float("TAKER_FEE_RATE", 0.07),
 
 		MaxSpread:       r.float("MAX_SPREAD_CENTS", 10) / 100,
 		MinTimeToExpiry: r.duration("MIN_HOURS_TO_EXPIRY", 1, time.Hour),
@@ -178,6 +182,7 @@ func (c Config) validate() []error {
 	check(c.ReviewMaxInterval > 0, "REVIEW_MAX_INTERVAL_DAYS must be positive")
 	check(c.ReviewMinValueMultiple >= 0, "REVIEW_MIN_VALUE_MULTIPLE must not be negative")
 	check(c.MaxTotalExposurePct > 0 && c.MaxTotalExposurePct <= 1, "MAX_TOTAL_EXPOSURE_PCT must be in (0, 1]")
+	check(c.MaxRelatedExposurePct >= 0 && c.MaxRelatedExposurePct <= 1, "MAX_RELATED_EXPOSURE_PCT must be in [0, 1]; 0 disables the cap")
 	check(c.MaxDailyLossUSD > 0, "MAX_DAILY_LOSS_USD must be positive")
 	check(c.TakerFeeRate >= 0 && c.TakerFeeRate < 1, "TAKER_FEE_RATE must be in [0, 1)")
 	check(c.MaxSpread > 0 && c.MaxSpread < 1, "MAX_SPREAD_CENTS must be between 0 and 100")
