@@ -303,8 +303,12 @@ sqlite3 kalshi-bot.db "select date(evaluated_at,'unixepoch') day, count(*) forec
 - **Daily loss circuit breaker.** In live mode the first equity reading of each UTC day (cash plus
   position value, from `GET /portfolio/balance`) is the baseline. Once equity is
   `MAX_DAILY_LOSS_USD` below it, new orders stop until the next UTC day, even if equity recovers.
-  This counts unrealised losses and fees, not only settled ones. Deposits and withdrawals move
-  equity too: a withdrawal can trip the breaker and a deposit can mask a loss.
+  This counts unrealised losses and fees, not only settled ones. Deposits applied and withdrawals
+  requested during the day are taken out of the comparison, so moving money does not look like
+  profit or loss. If that history cannot be read, the bot warns and compares raw equity.
+- **Requests are paced** to stay inside the rate limits of Kalshi's Basic tier: about 16 reads and
+  8 order writes a second, and one balance read and one transfer a second. A `429` is still
+  retried with backoff.
 - **Limit orders only**, immediate-or-cancel at the price read from the book. Nothing rests, so
   there are no stale orders to manage, and the fill can never be worse than the limit.
 - **Orders are never blindly retried.** A `429` is retried because the exchange did not process it.

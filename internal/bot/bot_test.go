@@ -63,6 +63,8 @@ type fakeKalshi struct {
 	// shardCents, when set, is served as the per-shard split of the balance.
 	shardCents     map[int]int64
 	transferBodies []map[string]any
+	deposits       []map[string]any
+	withdrawals    []map[string]any
 	transferStatus int
 	positions      []map[string]any
 	remoteOrders   []map[string]any
@@ -149,6 +151,10 @@ func (f *fakeKalshi) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.shardCents[int(body["source_exchange_shard"].(float64))] -= cents
 		f.shardCents[int(body["destination_exchange_shard"].(float64))] += cents
 		reply(map[string]any{"transfer_id": "tr-1"})
+	case path == "/portfolio/deposits":
+		reply(map[string]any{"deposits": f.deposits, "cursor": ""})
+	case path == "/portfolio/withdrawals":
+		reply(map[string]any{"withdrawals": f.withdrawals, "cursor": ""})
 	case path == "/portfolio/positions":
 		reply(map[string]any{"market_positions": f.positions, "event_positions": []any{}, "cursor": ""})
 	case path == "/portfolio/orders" && r.Method == http.MethodGet:
@@ -265,7 +271,7 @@ func newHarness(t *testing.T, cfg config.Config, authenticated bool) *harness {
 			t.Fatal(err)
 		}
 	}
-	client, err := kalshi.NewClient(srv.URL+"/trade-api/v2", signer,
+	client, err := kalshi.NewClient(srv.URL+"/trade-api/v2", signer, kalshi.WithRateLimits(kalshi.RateLimits{}),
 		kalshi.WithRetryPolicy(kalshi.RetryPolicy{MaxAttempts: 2, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}))
 	if err != nil {
 		t.Fatal(err)
@@ -986,5 +992,39 @@ func TestSmallPositionIsReviewedOnlyAfterAPriceMove(t *testing.T) {
 	h.cycle(t)
 	if got := h.fc.called(); len(got) != 2 {
 		t.Errorf("forecaster calls = %v, want a review after the price move", got)
+	}
+}
+
+func TestDepositsAndWithdrawalsAreNotProfitOrLoss(t *testing.T) {
+	h := newHarness(t, testConfig(false), true)
+	h.kalshi.markets = []fakeMarket{liquidMarket("FIRST")}
+	h.fc.forecasts["FIRST"] = forecast(0.46)
+	h.fc.forecasts["SECOND"] = forecast(0.46)
+	h.fc.forecasts["THIRD"] = forecast(0.46)
+	h.cycle(t)
+
+	// $200 is withdrawn. Equity falls from $1000 to $800, none of it lost.
+	h.kalshi.withdrawals = []map[string]any{
+		{"id": "w1", "status": "pending", "amount_cents": 20000, "created_ts": testNow.Unix()},
+		{"id": "w0", "status": "applied", "amount_cents": 50000, "created_ts": testNow.Add(-48 * time.Hour).Unix()},
+	}
+	h.kalshi.balanceCents = 80000
+	h.kalshi.markets = append(h.kalshi.markets, liquidMarket("SECOND"))
+	h.cycle(t)
+	if n := len(h.fc.called()); n != 2 {
+		t.Fatalf("forecasts = %d, want 2: a withdrawal tripped the loss limit", n)
+	}
+
+	// $500 is deposited, but $15 has been lost: $800 + $500 - $15.
+	finalized := testNow.Unix()
+	h.kalshi.deposits = []map[string]any{
+		{"id": "d1", "status": "applied", "amount_cents": 50000, "created_ts": testNow.Add(-72 * time.Hour).Unix(), "finalized_ts": finalized},
+		{"id": "d2", "status": "pending", "amount_cents": 90000, "created_ts": testNow.Unix()},
+	}
+	h.kalshi.balanceCents = 128500
+	h.kalshi.markets = append(h.kalshi.markets, liquidMarket("THIRD"))
+	h.cycle(t)
+	if n := len(h.fc.called()); n != 2 {
+		t.Errorf("forecasts = %d, want 2: a deposit hid a loss past the limit", n)
 	}
 }

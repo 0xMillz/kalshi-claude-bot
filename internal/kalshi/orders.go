@@ -23,6 +23,7 @@ const (
 
 	timeInForceIOC         = "immediate_or_cancel"
 	selfTradeTakerAtCross  = "taker_at_cross"
+	ordersPath             = "/portfolio/events/orders"
 	clientOrderIDPrefix    = "kcb-"
 	clientOrderIDHashChars = 40
 )
@@ -130,7 +131,7 @@ func (c *Client) PlaceBuyOrder(ctx context.Context, o BuyOrder) (OrderResult, er
 	if err := o.validate(); err != nil {
 		return out, err
 	}
-	err := c.do(ctx, request{method: http.MethodPost, path: "/portfolio/events/orders", body: o.request(), needsAuth: true}, &out)
+	err := c.do(ctx, request{method: http.MethodPost, path: ordersPath, body: o.request(), needsAuth: true}, &out)
 	return out, err
 }
 
@@ -142,7 +143,7 @@ func (c *Client) PlaceSellOrder(ctx context.Context, o SellOrder) (OrderResult, 
 	if err := BuyOrder(o).validate(); err != nil {
 		return out, err
 	}
-	err := c.do(ctx, request{method: http.MethodPost, path: "/portfolio/events/orders", body: o.request(), needsAuth: true}, &out)
+	err := c.do(ctx, request{method: http.MethodPost, path: ordersPath, body: o.request(), needsAuth: true}, &out)
 	return out, err
 }
 

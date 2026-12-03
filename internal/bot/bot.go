@@ -474,7 +474,16 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 	if err != nil {
 		return nil, false, err
 	}
-	day, err := b.store.ObserveEquity(ctx, now.Format(time.DateOnly), bal.EquityCents())
+	// Money moved in or out today is not trading profit or loss, so the
+	// day's equity is tracked with it taken out.
+	deposited, err := b.netDeposits(ctx, now.Truncate(24*time.Hour))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		b.log.Warn("could not load deposits and withdrawals; any made today will count toward the daily loss limit as profit or loss", "error", err)
+	}
+	day, err := b.store.ObserveEquity(ctx, now.Format(time.DateOnly), bal.EquityCents()-deposited)
 	if err != nil {
 		return nil, false, err
 	}
@@ -485,7 +494,8 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 		}
 		b.log.Error("daily loss limit reached; halting new orders",
 			"loss_usd", loss, "max_daily_loss_usd", b.cfg.MaxDailyLossUSD,
-			"start_equity_usd", cents(day.StartCents), "equity_usd", cents(day.LastCents))
+			"start_equity_usd", cents(day.StartCents), "equity_usd", cents(day.LastCents),
+			"net_deposits_today_usd", cents(deposited))
 		return acct, true, nil
 	}
 	if day.Halted() {
@@ -526,8 +536,42 @@ func (b *Bot) loadAccount(ctx context.Context, now time.Time) (*account, bool, e
 		acct.pooled = b.cfg.AutoTransfer
 	}
 	b.log.Debug("account loaded", "bankroll_usd", round2(acct.bankroll), "cash_usd", round2(acct.cash),
-		"exposure_usd", round2(acct.exposure), "day_pnl_usd", -loss)
+		"exposure_usd", round2(acct.exposure), "day_pnl_usd", -loss, "net_deposits_today_usd", cents(deposited))
 	return acct, false, nil
+}
+
+// netDeposits is the cash, in cents, that deposits added to the balance
+// since the given time, less what withdrawals took out.
+func (b *Bot) netDeposits(ctx context.Context, since time.Time) (int64, error) {
+	deposits, err := b.client.GetDeposits(ctx)
+	if err != nil {
+		return 0, err
+	}
+	withdrawals, err := b.client.GetWithdrawals(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var net int64
+	for _, d := range deposits {
+		// A deposit reaches the balance when it is applied, which can be
+		// days after it was created.
+		at := d.CreatedTS
+		if d.FinalizedTS != nil {
+			at = *d.FinalizedTS
+		}
+		if d.Status == kalshi.MovementApplied && at >= since.Unix() {
+			net += d.AmountCents
+		}
+	}
+	for _, w := range withdrawals {
+		// A withdrawal is assumed to leave the balance when it is requested.
+		// Counting one that has not left yet only delays the loss limit;
+		// missing one that has would trip it on money that was not lost.
+		if (w.Status == kalshi.MovementPending || w.Status == kalshi.MovementApplied) && w.CreatedTS >= since.Unix() {
+			net -= w.AmountCents
+		}
+	}
+	return net, nil
 }
 
 func (b *Bot) scan(ctx context.Context) ([]kalshi.Market, error) {

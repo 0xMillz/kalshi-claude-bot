@@ -18,7 +18,7 @@ func newTestClient(t *testing.T, handler http.Handler, signer *Signer) *Client {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	c, err := NewClient(srv.URL+"/trade-api/v2", signer, WithRetryPolicy(fastRetry))
+	c, err := NewClient(srv.URL+"/trade-api/v2", signer, WithRetryPolicy(fastRetry), WithRateLimits(RateLimits{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -431,5 +431,44 @@ func TestPlaceSellOrderIsReduceOnlyOnTheOppositeBookSide(t *testing.T) {
 			b["reduce_only"] != true || b["time_in_force"] != "immediate_or_cancel" {
 			t.Errorf("sell body %d = %v", i, b)
 		}
+	}
+}
+
+func TestRequestsArePacedPerBucket(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := NewClient(srv.URL+"/trade-api/v2", testSigner(t), WithRateLimits(RateLimits{Balance: 60 * time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	for range 3 {
+		if _, err := c.GetBalance(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if took := time.Since(start); took < 120*time.Millisecond {
+		t.Errorf("3 balance reads took %s, want at least 120ms", took)
+	}
+
+	// Other buckets are not held up by the balance bucket.
+	start = time.Now()
+	for range 3 {
+		if _, err := c.GetOpenPositions(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Errorf("3 unpaced reads took %s", took)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	c.GetBalance(context.Background())
+	if _, err := c.GetBalance(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("paced request with an expired context: err = %v", err)
 	}
 }

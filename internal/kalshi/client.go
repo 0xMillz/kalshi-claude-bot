@@ -77,6 +77,7 @@ type Client struct {
 	http    *http.Client
 	signer  *Signer
 	retry   RetryPolicy
+	pacers  *pacers
 	logger  *slog.Logger
 	now     func() time.Time
 }
@@ -85,6 +86,7 @@ type Option func(*Client)
 
 func WithHTTPClient(h *http.Client) Option  { return func(c *Client) { c.http = h } }
 func WithRetryPolicy(p RetryPolicy) Option  { return func(c *Client) { c.retry = p } }
+func WithRateLimits(l RateLimits) Option    { return func(c *Client) { c.pacers = newPacers(l) } }
 func WithLogger(l *slog.Logger) Option      { return func(c *Client) { c.logger = l } }
 func WithClock(now func() time.Time) Option { return func(c *Client) { c.now = now } }
 
@@ -104,6 +106,7 @@ func NewClient(baseURL string, signer *Signer, opts ...Option) (*Client, error) 
 		http:    &http.Client{Timeout: 30 * time.Second},
 		signer:  signer,
 		retry:   DefaultRetryPolicy,
+		pacers:  newPacers(DefaultRateLimits),
 		logger:  slog.New(slog.DiscardHandler),
 		now:     time.Now,
 	}
@@ -154,6 +157,9 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 				return ctx.Err()
 			case <-time.After(delay):
 			}
+		}
+		if err := c.pacers.bucket(r).wait(ctx); err != nil {
+			return err
 		}
 		retryable, err := c.attempt(ctx, r, u.String(), payload, out)
 		if err == nil {

@@ -2,6 +2,7 @@ package kalshi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -46,12 +47,20 @@ type Positions struct {
 
 func (c *Client) GetBalance(ctx context.Context) (Balance, error) {
 	var out Balance
-	err := c.do(ctx, request{method: http.MethodGet, path: "/portfolio/balance", idempotent: true, needsAuth: true}, &out)
+	err := c.do(ctx, request{method: http.MethodGet, path: balancePath, idempotent: true, needsAuth: true}, &out)
 	return out, err
 }
 
-// predictionsAccount names the event-contract account in transfer requests.
-const predictionsAccount = "event_contract"
+const (
+	balancePath       = "/portfolio/balance"
+	shardTransferPath = "/portfolio/intra_exchange_instance_transfer"
+
+	// predictionsAccount names the event-contract account in transfer requests.
+	predictionsAccount = "event_contract"
+
+	cashMovementPageLen  = 500
+	cashMovementMaxPages = 10
+)
 
 type shardTransferRequest struct {
 	Source           string `json:"source"`
@@ -81,8 +90,62 @@ func (c *Client) TransferBetweenShards(ctx context.Context, from, to int, centic
 	var out struct {
 		TransferID string `json:"transfer_id"`
 	}
-	err := c.do(ctx, request{method: http.MethodPost, path: "/portfolio/intra_exchange_instance_transfer", body: body, needsAuth: true}, &out)
+	err := c.do(ctx, request{method: http.MethodPost, path: shardTransferPath, body: body, needsAuth: true}, &out)
 	return out.TransferID, err
+}
+
+// Cash movement statuses.
+const (
+	MovementPending = "pending"
+	MovementApplied = "applied"
+)
+
+// CashMovement is one deposit into or withdrawal from the account.
+type CashMovement struct {
+	ID          string `json:"id"`
+	Status      string `json:"status"`
+	AmountCents int64  `json:"amount_cents"`
+	CreatedTS   int64  `json:"created_ts"`
+	// FinalizedTS is when the movement was applied, failed or returned;
+	// nil while it is pending.
+	FinalizedTS *int64 `json:"finalized_ts"`
+}
+
+func (c *Client) GetDeposits(ctx context.Context) ([]CashMovement, error) {
+	return c.cashMovements(ctx, "/portfolio/deposits", "deposits")
+}
+
+func (c *Client) GetWithdrawals(ctx context.Context) ([]CashMovement, error) {
+	return c.cashMovements(ctx, "/portfolio/withdrawals", "withdrawals")
+}
+
+// cashMovements reads up to cashMovementMaxPages pages of history. The API
+// does not document the order of results or offer a time filter.
+func (c *Client) cashMovements(ctx context.Context, path, key string) ([]CashMovement, error) {
+	var all []CashMovement
+	q := url.Values{"limit": {strconv.Itoa(cashMovementPageLen)}}
+	for range cashMovementMaxPages {
+		var out map[string]json.RawMessage
+		if err := c.do(ctx, request{method: http.MethodGet, path: path, query: q, idempotent: true, needsAuth: true}, &out); err != nil {
+			return nil, err
+		}
+		var page []CashMovement
+		if raw, ok := out[key]; ok {
+			if err := json.Unmarshal(raw, &page); err != nil {
+				return nil, fmt.Errorf("kalshi: decode %s: %w", key, err)
+			}
+		}
+		all = append(all, page...)
+		var cursor string
+		if raw, ok := out["cursor"]; ok {
+			json.Unmarshal(raw, &cursor)
+		}
+		if cursor == "" || len(page) == 0 {
+			break
+		}
+		q.Set("cursor", cursor)
+	}
+	return all, nil
 }
 
 // GetOpenPositions returns every unsettled position with non-zero net
