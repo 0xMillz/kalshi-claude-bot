@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"kalshi-claude-bot/internal/budget"
+	"kalshi-claude-bot/internal/forecaster"
 )
 
 type Config struct {
@@ -20,11 +21,16 @@ type Config struct {
 	KalshiKeyID          string
 	KalshiPrivateKeyPath string
 
-	AnthropicAPIKey   string
-	ClaudeModel       string
-	ClaudeEffort      string
-	ClaudeWebSearch   bool
-	ClaudeMaxSearches int
+	// Provider is ProviderAnthropic or ProviderOpenAI; the latter is any
+	// endpoint that speaks the OpenAI chat completions API.
+	Provider string
+	APIKey   string
+	Model    string
+	// BaseURL is the API root. Empty means the provider's own endpoint.
+	BaseURL     string
+	Effort      string
+	WebSearch   bool
+	MaxSearches int
 
 	// MonthlyBudgetUSD paces model spend across the calendar month; 0 turns
 	// pacing off.
@@ -85,6 +91,24 @@ type Config struct {
 	LogFormat              string
 }
 
+const (
+	ProviderAnthropic = "anthropic"
+	ProviderOpenAI    = "openai"
+
+	defaultAnthropicModel = "claude-sonnet-4-6"
+)
+
+// NeedsModelSetup reports whether nothing in the environment says which
+// model API to use, the state of a first run.
+func NeedsModelSetup() bool {
+	for _, key := range []string{"AI_PROVIDER", "AI_API_KEY", "ANTHROPIC_API_KEY"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // HasKalshiCredentials reports whether signed requests are possible.
 func (c Config) HasKalshiCredentials() bool {
 	return c.KalshiKeyID != "" && c.KalshiPrivateKeyPath != ""
@@ -99,16 +123,18 @@ func Load() (Config, error) {
 		KalshiKeyID:          r.str("KALSHI_KEY_ID", ""),
 		KalshiPrivateKeyPath: r.str("KALSHI_PRIVATE_KEY_PATH", ""),
 
-		AnthropicAPIKey:   r.str("ANTHROPIC_API_KEY", ""),
-		ClaudeModel:       r.str("CLAUDE_MODEL", "claude-sonnet-4-6"),
-		ClaudeEffort:      strings.ToLower(r.str("CLAUDE_EFFORT", "")),
-		ClaudeWebSearch:   r.boolean("CLAUDE_WEB_SEARCH", true),
-		ClaudeMaxSearches: r.integer("CLAUDE_MAX_SEARCHES", 3),
+		Provider:    strings.ToLower(r.str("AI_PROVIDER", ProviderAnthropic)),
+		APIKey:      r.str(either("AI_API_KEY", "ANTHROPIC_API_KEY"), ""),
+		Model:       r.str(either("AI_MODEL", "CLAUDE_MODEL"), ""),
+		BaseURL:     strings.TrimRight(r.str("AI_BASE_URL", ""), "/"),
+		Effort:      strings.ToLower(r.str(either("AI_EFFORT", "CLAUDE_EFFORT"), "")),
+		WebSearch:   r.boolean(either("AI_WEB_SEARCH", "CLAUDE_WEB_SEARCH"), true),
+		MaxSearches: r.integer(either("AI_MAX_SEARCHES", "CLAUDE_MAX_SEARCHES"), 3),
 
 		MonthlyBudgetUSD: r.float("MONTHLY_BUDGET_USD", 0),
 		Pricing: budget.Pricing{
-			InputPerMTok:  r.float("CLAUDE_INPUT_USD_PER_MTOK", 0),
-			OutputPerMTok: r.float("CLAUDE_OUTPUT_USD_PER_MTOK", 0),
+			InputPerMTok:  r.float(either("AI_INPUT_USD_PER_MTOK", "CLAUDE_INPUT_USD_PER_MTOK"), 0),
+			OutputPerMTok: r.float(either("AI_OUTPUT_USD_PER_MTOK", "CLAUDE_OUTPUT_USD_PER_MTOK"), 0),
 			PerSearch:     r.float("WEB_SEARCH_USD_PER_1000", 10) / 1000,
 		},
 
@@ -150,8 +176,21 @@ func Load() (Config, error) {
 		DBPath:                 r.str("DB_PATH", "kalshi-bot.db"),
 		LogFormat:              strings.ToLower(r.str("LOG_FORMAT", "auto")),
 	}
-	if !c.Pricing.Known() {
-		c.Pricing.InputPerMTok, c.Pricing.OutputPerMTok, _ = budget.ListPrice(c.ClaudeModel)
+	switch c.Provider {
+	case ProviderAnthropic:
+		if c.Model == "" {
+			c.Model = defaultAnthropicModel
+		}
+		if !c.Pricing.Known() {
+			c.Pricing.InputPerMTok, c.Pricing.OutputPerMTok, _ = budget.ListPrice(c.Model)
+		}
+	case ProviderOpenAI:
+		if c.BaseURL == "" {
+			c.BaseURL = forecaster.DefaultOpenAIBaseURL
+		}
+		// The chat completions API has no search tool that works across
+		// the services that implement it.
+		c.WebSearch = false
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(r.str("LOG_LEVEL", "info"))); err != nil {
 		r.fail("LOG_LEVEL", "must be debug, info, warn, or error")
@@ -167,7 +206,21 @@ func (c Config) validate() []error {
 			errs = append(errs, fmt.Errorf(format, args...))
 		}
 	}
-	check(c.AnthropicAPIKey != "", "ANTHROPIC_API_KEY is required")
+	switch c.Provider {
+	case ProviderAnthropic:
+		check(c.APIKey != "", "AI_API_KEY (or ANTHROPIC_API_KEY) is required")
+		switch c.Effort {
+		case "", "low", "medium", "high", "xhigh", "max":
+		default:
+			check(false, "AI_EFFORT must be low, medium, high, xhigh, or max")
+		}
+	case ProviderOpenAI:
+		check(c.Model != "", "AI_MODEL is required when AI_PROVIDER=openai")
+		// Local servers such as Ollama take no key.
+		check(c.APIKey != "" || c.BaseURL != forecaster.DefaultOpenAIBaseURL, "AI_API_KEY is required")
+	default:
+		check(false, "AI_PROVIDER must be anthropic or openai")
+	}
 	check((c.KalshiKeyID == "") == (c.KalshiPrivateKeyPath == ""),
 		"KALSHI_KEY_ID and KALSHI_PRIVATE_KEY_PATH must be set together")
 	check(c.DryRun || c.HasKalshiCredentials(),
@@ -197,19 +250,23 @@ func (c Config) validate() []error {
 	check(c.MaxForecastsPerDay > 0, "MAX_FORECASTS_PER_DAY must be positive")
 	check(c.MaxForecastsPerEvent > 0, "MAX_FORECASTS_PER_EVENT must be positive")
 	check(c.MaxMarketsPerScan > 0, "MAX_MARKETS_PER_SCAN must be positive")
-	check(c.ClaudeMaxSearches > 0, "CLAUDE_MAX_SEARCHES must be positive")
+	check(c.MaxSearches > 0, "AI_MAX_SEARCHES must be positive")
 	check(c.MonthlyBudgetUSD >= 0, "MONTHLY_BUDGET_USD must not be negative")
 	check(c.Pricing.InputPerMTok >= 0 && c.Pricing.OutputPerMTok >= 0 && c.Pricing.PerSearch >= 0,
-		"CLAUDE_INPUT_USD_PER_MTOK, CLAUDE_OUTPUT_USD_PER_MTOK and WEB_SEARCH_USD_PER_1000 must not be negative")
+		"AI_INPUT_USD_PER_MTOK, AI_OUTPUT_USD_PER_MTOK and WEB_SEARCH_USD_PER_1000 must not be negative")
 	check(c.MonthlyBudgetUSD == 0 || c.Pricing.Known(),
-		"MONTHLY_BUDGET_USD needs a price for CLAUDE_MODEL %q: set CLAUDE_INPUT_USD_PER_MTOK and CLAUDE_OUTPUT_USD_PER_MTOK", c.ClaudeModel)
+		"MONTHLY_BUDGET_USD needs a price for AI_MODEL %q: set AI_INPUT_USD_PER_MTOK and AI_OUTPUT_USD_PER_MTOK", c.Model)
 	check(slices.Contains([]string{"auto", "pretty", "text", "json"}, c.LogFormat), "LOG_FORMAT must be auto, pretty, text or json")
-	switch c.ClaudeEffort {
-	case "", "low", "medium", "high", "xhigh", "max":
-	default:
-		check(false, "CLAUDE_EFFORT must be low, medium, high, xhigh, or max")
-	}
 	return errs
+}
+
+// either returns the first of the keys that is set, so a setting keeps
+// working under the name it had before other providers were supported.
+func either(key, former string) string {
+	if strings.TrimSpace(os.Getenv(key)) == "" && strings.TrimSpace(os.Getenv(former)) != "" {
+		return former
+	}
+	return key
 }
 
 type reader struct{ errs []error }

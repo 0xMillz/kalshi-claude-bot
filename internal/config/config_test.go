@@ -11,6 +11,8 @@ import (
 
 var allKeys = []string{
 	"KALSHI_BASE_URL", "KALSHI_KEY_ID", "KALSHI_PRIVATE_KEY_PATH", "ANTHROPIC_API_KEY", "CLAUDE_MODEL",
+	"AI_PROVIDER", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL", "AI_EFFORT", "AI_WEB_SEARCH", "AI_MAX_SEARCHES",
+	"AI_INPUT_USD_PER_MTOK", "AI_OUTPUT_USD_PER_MTOK", "CLAUDE_INPUT_USD_PER_MTOK", "CLAUDE_OUTPUT_USD_PER_MTOK", "MONTHLY_BUDGET_USD",
 	"CLAUDE_EFFORT", "CLAUDE_WEB_SEARCH", "CLAUDE_MAX_SEARCHES", "BANKROLL_USD", "MIN_EDGE", "MAX_EDGE",
 	"KELLY_FRACTION", "MAX_BET_PCT", "MAX_TOTAL_EXPOSURE_PCT", "MAX_DAILY_LOSS_USD", "TAKER_FEE_RATE",
 	"MAX_SPREAD_CENTS", "MIN_HOURS_TO_EXPIRY", "MAX_DAYS_TO_EXPIRY", "MIN_VOLUME_24H", "SERIES_TICKERS",
@@ -41,7 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 	if !strings.Contains(c.KalshiBaseURL, "demo") {
 		t.Errorf("default base URL %q is not the demo environment", c.KalshiBaseURL)
 	}
-	if c.ClaudeModel != "claude-sonnet-4-6" || c.MaxSpread != 0.10 || c.MinTimeToExpiry != 24*time.Hour ||
+	if c.Model != "claude-sonnet-4-6" || c.MaxSpread != 0.10 || c.MinTimeToExpiry != 24*time.Hour ||
 		c.ReevalInterval != 6*time.Hour || c.PollInterval != 5*time.Minute || c.LogLevel != slog.LevelInfo || c.LogFormat != "auto" {
 		t.Errorf("unexpected defaults: %+v", c)
 	}
@@ -71,7 +73,7 @@ func TestLoadOverrides(t *testing.T) {
 	if len(c.SeriesTickers) != 2 || c.SeriesTickers[0] != "KXHIGHNY" || c.SeriesTickers[1] != "KXFED" {
 		t.Errorf("series tickers = %q", c.SeriesTickers)
 	}
-	if c.LogLevel != slog.LevelDebug || c.LogFormat != "json" || c.ClaudeWebSearch || !c.HasKalshiCredentials() {
+	if c.LogLevel != slog.LevelDebug || c.LogFormat != "json" || c.WebSearch || !c.HasKalshiCredentials() {
 		t.Errorf("misc settings = %+v", c)
 	}
 }
@@ -87,10 +89,69 @@ func TestLoadReportsEveryProblem(t *testing.T) {
 	}
 	for _, want := range []string{
 		"ANTHROPIC_API_KEY", "required when DRY_RUN=false", "BANKROLL_USD must be a number", "KELLY_FRACTION",
-		"MIN_EDGE", "MAX_BET_PCT", "POLL_INTERVAL_SECONDS", "LOG_LEVEL", "CLAUDE_EFFORT",
+		"MIN_EDGE", "MAX_BET_PCT", "POLL_INTERVAL_SECONDS", "LOG_LEVEL", "AI_EFFORT",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error does not mention %q:\n%v", want, err)
+		}
+	}
+}
+
+func TestNewSettingNamesWinOverFormerOnes(t *testing.T) {
+	setEnv(t, map[string]string{
+		"ANTHROPIC_API_KEY": "old-key", "AI_API_KEY": "new-key",
+		"CLAUDE_MODEL": "claude-opus-5-5", "CLAUDE_MAX_SEARCHES": "5", "AI_MAX_SEARCHES": "2",
+	})
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Provider != ProviderAnthropic || c.APIKey != "new-key" || c.Model != "claude-opus-5-5" || c.MaxSearches != 2 {
+		t.Errorf("provider=%q key=%q model=%q searches=%d", c.Provider, c.APIKey, c.Model, c.MaxSearches)
+	}
+	if c.Pricing.InputPerMTok != 4 {
+		t.Errorf("list price not applied: %+v", c.Pricing)
+	}
+}
+
+func TestOpenAIProvider(t *testing.T) {
+	setEnv(t, map[string]string{"AI_PROVIDER": "OpenAI", "AI_API_KEY": "k", "AI_MODEL": "some-model", "AI_EFFORT": "minimal"})
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Provider != ProviderOpenAI || c.BaseURL != "https://api.openai.com/v1" || c.WebSearch || c.Pricing.Known() {
+		t.Errorf("config = %+v", c)
+	}
+
+	setEnv(t, map[string]string{"AI_PROVIDER": "openai", "AI_MODEL": "llama", "AI_BASE_URL": "http://localhost:11434/v1/"})
+	if c, err = Load(); err != nil || c.BaseURL != "http://localhost:11434/v1" {
+		t.Errorf("local server without a key: base=%q err=%v", c.BaseURL, err)
+	}
+
+	for want, vars := range map[string]map[string]string{
+		"AI_MODEL is required":   {"AI_PROVIDER": "openai", "AI_API_KEY": "k"},
+		"AI_API_KEY is required": {"AI_PROVIDER": "openai", "AI_MODEL": "m"},
+		"AI_PROVIDER must be":    {"AI_PROVIDER": "gemini", "AI_API_KEY": "k"},
+		"MONTHLY_BUDGET_USD needs a price": {
+			"AI_PROVIDER": "openai", "AI_API_KEY": "k", "AI_MODEL": "m", "MONTHLY_BUDGET_USD": "50"},
+	} {
+		setEnv(t, vars)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%v: err = %v, want %q", vars, err, want)
+		}
+	}
+}
+
+func TestNeedsModelSetup(t *testing.T) {
+	setEnv(t, nil)
+	if !NeedsModelSetup() {
+		t.Error("an empty environment should need setup")
+	}
+	for _, key := range []string{"AI_PROVIDER", "AI_API_KEY", "ANTHROPIC_API_KEY"} {
+		setEnv(t, map[string]string{key: "x"})
+		if NeedsModelSetup() {
+			t.Errorf("%s is set but setup is still wanted", key)
 		}
 	}
 }

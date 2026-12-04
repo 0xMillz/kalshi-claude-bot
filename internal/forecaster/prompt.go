@@ -10,6 +10,30 @@ const toolName = "submit_forecast"
 
 const toolDescription = "Record the final forecast for the market. Call this exactly once, after any research, as the last thing you do."
 
+var (
+	forecastProperties = map[string]any{
+		"reasoning": map[string]any{
+			"type":        "string",
+			"description": "Two or three sentences justifying the probability, tied to the resolution rules.",
+		},
+		"estimated_probability": map[string]any{
+			"type":        "number",
+			"description": "Probability from 0.01 to 0.99 that the market resolves YES.",
+		},
+		"settlement_risk": map[string]any{
+			"type":        "string",
+			"enum":        []string{string(Low), string(Medium), string(High)},
+			"description": "Risk that the market settles differently from a plain reading of the question.",
+		},
+		"confidence": map[string]any{
+			"type":        "string",
+			"enum":        []string{string(Low), string(Medium), string(High)},
+			"description": "How well-informed the estimate is.",
+		},
+	}
+	forecastRequired = []string{"reasoning", "estimated_probability", "settlement_risk", "confidence"}
+)
+
 const systemPromptBase = `You are the forecasting component of an automated trading system for Kalshi, a regulated US exchange for binary event contracts. For each market you are given, estimate the probability that it resolves YES.
 
 A separate component compares your probability with the live market price and decides whether to trade. What it needs from you is an estimate that is independent of the market and well calibrated: across all the markets where you answer 0.70, about 70% should resolve YES. An overconfident estimate is worse than an honest uncertain one, because position sizes scale with the gap between your number and the price.

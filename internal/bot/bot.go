@@ -467,7 +467,7 @@ func (b *Bot) spendSince(ctx context.Context, t time.Time) (usd float64, calls i
 	for _, u := range usage {
 		// History recorded under another model keeps that model's price.
 		price := b.cfg.Pricing
-		if u.Model != b.cfg.ClaudeModel {
+		if u.Model != b.cfg.Model {
 			if in, out, ok := budget.ListPrice(u.Model); ok {
 				price.InputPerMTok, price.OutputPerMTok = in, out
 			}
@@ -927,7 +927,7 @@ func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec
 		if errors.Is(ferr, forecaster.ErrMisconfigured) || errors.Is(ferr, forecaster.ErrUnavailable) {
 			return rec, true, ferr
 		}
-		rec.Model = b.cfg.ClaudeModel
+		rec.Model = b.cfg.Model
 		rec.Error = ferr.Error()
 		if err := b.store.SaveForecast(ctx, rec); err != nil {
 			return rec, true, err

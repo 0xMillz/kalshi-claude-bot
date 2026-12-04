@@ -79,10 +79,10 @@ var (
 	// ErrMisconfigured means the API rejected the credentials, model, or
 	// request shape. Every market would fail the same way, so callers should
 	// stop rather than move on to the next one.
-	ErrMisconfigured = errors.New("forecaster: Claude API rejected the request configuration")
+	ErrMisconfigured = errors.New("forecaster: model API rejected the request configuration")
 	// ErrUnavailable means the API could not be reached or failed
 	// transiently. It says nothing about the market being forecast.
-	ErrUnavailable = errors.New("forecaster: Claude API unavailable")
+	ErrUnavailable = errors.New("forecaster: model API unavailable")
 )
 
 type forecastPayload struct {

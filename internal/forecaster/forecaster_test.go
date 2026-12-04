@@ -355,7 +355,7 @@ func TestClaudeForecastErrors(t *testing.T) {
 		defer srv.Close()
 		c := NewClaude(ClaudeConfig{APIKey: "bad", BaseURL: srv.URL})
 		_, err := c.Forecast(context.Background(), sampleMarket())
-		if !errors.Is(err, ErrMisconfigured) || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
+		if !errors.Is(err, ErrMisconfigured) || !strings.Contains(err.Error(), "AI_API_KEY") {
 			t.Errorf("err = %v", err)
 		}
 	})

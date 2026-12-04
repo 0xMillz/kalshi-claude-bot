@@ -1,4 +1,4 @@
-// Command bot scans Kalshi markets, forecasts them with Claude, and trades
+// Command bot scans Kalshi markets, forecasts them with a language model, and trades
 // where the forecast and the price disagree by more than fees and a margin.
 package main
 
@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+
+	"golang.org/x/term"
 
 	"kalshi-claude-bot/internal/bot"
 	"kalshi-claude-bot/internal/config"
@@ -35,6 +37,11 @@ func run() error {
 
 	if err := config.LoadDotEnv(*envFile); err != nil {
 		return fmt.Errorf("load %s: %w", *envFile, err)
+	}
+	if config.NeedsModelSetup() && term.IsTerminal(int(os.Stdin.Fd())) {
+		if err := setupModel(os.Stdin, os.Stderr, readSecret, *envFile); err != nil {
+			return fmt.Errorf("model setup: %w", err)
+		}
 	}
 	cfg, err := config.Load()
 	if err != nil {
@@ -63,13 +70,7 @@ func run() error {
 	}
 	defer st.Close()
 
-	fc := forecaster.NewClaude(forecaster.ClaudeConfig{
-		APIKey:      cfg.AnthropicAPIKey,
-		Model:       cfg.ClaudeModel,
-		Effort:      cfg.ClaudeEffort,
-		WebSearch:   cfg.ClaudeWebSearch,
-		MaxSearches: cfg.ClaudeMaxSearches,
-	})
+	fc := newForecaster(cfg)
 
 	b := bot.New(cfg, client, fc, st, logger)
 	if *reportOnly {
@@ -94,14 +95,33 @@ func run() error {
 	return err
 }
 
+func newForecaster(cfg config.Config) forecaster.Forecaster {
+	if cfg.Provider == config.ProviderOpenAI {
+		return forecaster.NewOpenAI(forecaster.OpenAIConfig{
+			APIKey:  cfg.APIKey,
+			Model:   cfg.Model,
+			BaseURL: cfg.BaseURL,
+			Effort:  cfg.Effort,
+		})
+	}
+	return forecaster.NewClaude(forecaster.ClaudeConfig{
+		APIKey:      cfg.APIKey,
+		Model:       cfg.Model,
+		BaseURL:     cfg.BaseURL,
+		Effort:      cfg.Effort,
+		WebSearch:   cfg.WebSearch,
+		MaxSearches: cfg.MaxSearches,
+	})
+}
+
 func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
 	env := "production"
 	if client.IsDemo() {
 		env = "demo"
 	}
 	attrs := []any{
-		"kalshi_env", env, "kalshi_base_url", cfg.KalshiBaseURL, "model", cfg.ClaudeModel,
-		"web_search", cfg.ClaudeWebSearch, "bankroll_usd", cfg.BankrollUSD, "min_edge", cfg.MinEdge,
+		"kalshi_env", env, "kalshi_base_url", cfg.KalshiBaseURL, "provider", cfg.Provider, "model", cfg.Model,
+		"web_search", cfg.WebSearch, "bankroll_usd", cfg.BankrollUSD, "min_edge", cfg.MinEdge,
 		"kelly_fraction", cfg.KellyFraction, "max_bet_pct", cfg.MaxBetPct,
 		"max_daily_loss_usd", cfg.MaxDailyLossUSD, "poll_interval", cfg.PollInterval, "db", cfg.DBPath,
 	}
@@ -116,6 +136,9 @@ func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
 	}
 	if cfg.ReviewPositions {
 		attrs = append(attrs, "review_positions", true)
+	}
+	if cfg.Provider == config.ProviderOpenAI {
+		logger.Warn("AI_PROVIDER=openai has no web search: forecasts rely on what the model already knows")
 	}
 	switch {
 	case cfg.DryRun:

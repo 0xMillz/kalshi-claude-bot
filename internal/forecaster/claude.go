@@ -92,29 +92,7 @@ func (c *Claude) tools() []anthropic.ToolUnionParam {
 	submit := anthropic.ToolParam{
 		Name:        toolName,
 		Description: anthropic.String(toolDescription),
-		InputSchema: anthropic.ToolInputSchemaParam{
-			Properties: map[string]any{
-				"reasoning": map[string]any{
-					"type":        "string",
-					"description": "Two or three sentences justifying the probability, tied to the resolution rules.",
-				},
-				"estimated_probability": map[string]any{
-					"type":        "number",
-					"description": "Probability from 0.01 to 0.99 that the market resolves YES.",
-				},
-				"settlement_risk": map[string]any{
-					"type":        "string",
-					"enum":        []string{string(Low), string(Medium), string(High)},
-					"description": "Risk that the market settles differently from a plain reading of the question.",
-				},
-				"confidence": map[string]any{
-					"type":        "string",
-					"enum":        []string{string(Low), string(Medium), string(High)},
-					"description": "How well-informed the estimate is.",
-				},
-			},
-			Required: []string{"reasoning", "estimated_probability", "settlement_risk", "confidence"},
-		},
+		InputSchema: anthropic.ToolInputSchemaParam{Properties: forecastProperties, Required: forecastRequired},
 	}
 	tools := []anthropic.ToolUnionParam{{OfTool: &submit}}
 	if c.webSearch {
@@ -303,11 +281,11 @@ func describeAPIError(err error) error {
 	}
 	switch apiErr.StatusCode {
 	case 401, 403:
-		return fmt.Errorf("%w (HTTP %d); check ANTHROPIC_API_KEY: %w", ErrMisconfigured, apiErr.StatusCode, err)
+		return fmt.Errorf("%w (HTTP %d); check AI_API_KEY (or ANTHROPIC_API_KEY): %w", ErrMisconfigured, apiErr.StatusCode, err)
 	case 404:
-		return fmt.Errorf("%w (HTTP 404); check that CLAUDE_MODEL is a valid model ID: %w", ErrMisconfigured, err)
+		return fmt.Errorf("%w (HTTP 404); check that AI_MODEL is a valid model ID: %w", ErrMisconfigured, err)
 	case 400:
-		return fmt.Errorf("%w (HTTP 400); CLAUDE_MODEL may not support adaptive thinking, CLAUDE_EFFORT, or web search: %w", ErrMisconfigured, err)
+		return fmt.Errorf("%w (HTTP 400); AI_MODEL may not support adaptive thinking, AI_EFFORT, or web search: %w", ErrMisconfigured, err)
 	}
 	return fmt.Errorf("%w (HTTP %d): %w", ErrUnavailable, apiErr.StatusCode, err)
 }

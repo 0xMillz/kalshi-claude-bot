@@ -1,7 +1,7 @@
 # kalshi-claude-bot
 
-An automated trading bot for [Kalshi](https://kalshi.com) event contracts. It asks Claude for an
-independent probability on each market, compares that with the live price, and buys when the gap
+An automated trading bot for [Kalshi](https://kalshi.com) event contracts. It asks a language model
+(Claude by default) for an independent probability on each market, compares that with the live price, and buys when the gap
 is larger than fees plus a configurable margin. Positions are sized with fractional Kelly and held
 to settlement.
 
@@ -24,8 +24,8 @@ Every `POLL_INTERVAL_SECONDS` the bot runs one cycle:
    the price reflects readings from the day itself (rainfall so far, the morning's gas price, the
    current bitcoin price) that a web search lags. Daily markets that open less than 24 hours
    before they close are never traded at that setting.
-4. **Forecast**. Reuse the cached forecast if it is still fresh; otherwise ask Claude, within
-   the per-cycle, per-event and per-day budgets. Claude never sees the price.
+4. **Forecast**. Reuse the cached forecast if it is still fresh; otherwise ask the model, within
+   the per-cycle, per-event and per-day budgets. The model never sees the price.
 5. **Decide**. Compute the fee-adjusted edge on YES and on NO, take the better side, and size it.
    This runs first against the listing quote, then again against a fresh orderbook.
 6. **Execute**. Record the decision in SQLite, then either log it (`DRY_RUN=true`) or submit an
@@ -35,7 +35,7 @@ Every `POLL_INTERVAL_SECONDS` the bot runs one cycle:
 cmd/bot              entrypoint, flags, signal handling
 internal/config      environment and .env loading, validation
 internal/kalshi      REST client: signing, retries, markets, orderbook, portfolio, V2 orders
-internal/forecaster  Claude client, prompt, forecast validation
+internal/forecaster  Claude and OpenAI-compatible clients, prompt, forecast validation
 internal/strategy    fees, Kelly sizing, filters, decision engine (pure functions)
 internal/store       SQLite: forecast history, orders, daily equity baseline
 internal/logging     logger setup and the console log format
@@ -50,7 +50,7 @@ Requires Go 1.26 or newer. No Kalshi account is needed for a dry run: market dat
 cp .env.example .env
 ```
 
-Set `ANTHROPIC_API_KEY` in `.env` (see below), then run a single cycle:
+Set `AI_API_KEY` in `.env` (see below), then run a single cycle:
 
 ```bash
 go run ./cmd/bot -once
@@ -73,21 +73,60 @@ meaningful dry run, point it at production market data, still with `DRY_RUN=true
 KALSHI_BASE_URL=https://external-api.kalshi.com/trade-api/v2
 ```
 
-Every forecast is a paid Claude API call. The defaults allow up to 10 per cycle and 200 per day;
+Every forecast is a paid model API call. The defaults allow up to 10 per cycle and 200 per day;
 lower `MAX_FORECASTS_PER_CYCLE` and `MAX_FORECASTS_PER_DAY` while you are experimenting.
 
-## Anthropic API key
+## Model API key
+
+If no model API is configured when the bot starts in a terminal, it asks which provider to use,
+the model, and the API key (typed without echo), and appends the answers to `.env`. You can also
+set them yourself.
+
+### Anthropic (default)
 
 Create a key in the Claude Console at <https://platform.claude.com/settings/keys> and put it in `.env`:
 
 ```
-ANTHROPIC_API_KEY=sk-ant-...
+AI_PROVIDER=anthropic
+AI_API_KEY=sk-ant-...
 ```
 
 The default model is `claude-sonnet-4-6`. Any model with adaptive thinking works, so
-`CLAUDE_MODEL=claude-sonnet-5-5` (newer and cheaper per token) or `claude-opus-5-5` are drop-in
-changes. With `CLAUDE_WEB_SEARCH=true` the model can look up current facts before answering; web
+`AI_MODEL=claude-sonnet-5-5` (newer and cheaper per token) or `claude-opus-5-5` are drop-in
+changes. With `AI_WEB_SEARCH=true` the model can look up current facts before answering; web
 search is billed per search on top of tokens.
+
+`ANTHROPIC_API_KEY` and the `CLAUDE_*` names these settings had before are still read; an `AI_*`
+setting wins when both are present.
+
+### OpenAI-compatible APIs
+
+`AI_PROVIDER=openai` talks to any service that implements OpenAI's chat completions API: OpenAI,
+OpenRouter, Groq, Mistral, xAI, a local Ollama server, and others.
+
+```
+AI_PROVIDER=openai
+AI_BASE_URL=https://openrouter.ai/api/v1
+AI_MODEL=<model ID as the service names it>
+AI_API_KEY=...
+```
+
+`AI_BASE_URL` defaults to `https://api.openai.com/v1`. `AI_MODEL` has no default, and the model
+must support tool calling. A local server that needs no key can leave `AI_API_KEY` empty.
+
+Differences from the Anthropic provider:
+
+- **No web search.** The chat completions API has no search tool that works across services, so
+  the model forecasts from what it already knows and is told to stay near base rates and report
+  low confidence. Expect more low-confidence forecasts and less use on markets that turn on recent
+  events.
+- **No built-in prices.** Set `AI_INPUT_USD_PER_MTOK` and `AI_OUTPUT_USD_PER_MTOK` to have costs
+  reported; `MONTHLY_BUDGET_USD` requires them.
+- **Effort.** `AI_EFFORT` is sent as `reasoning_effort`; leave it empty for models that do not
+  accept one.
+
+Forecast quality depends on the model. The report (`-report`) scores all forecasts together, so
+start a new `DB_PATH` when you switch models if you want to judge one on its own.
 
 ## Kalshi demo API keys
 
@@ -264,7 +303,7 @@ A trade is skipped when:
 
 ## Forecasting
 
-Each request gives Claude the current UTC time, the series, event and market titles, the YES
+Each request gives the model the current UTC time, the series, event and market titles, the YES
 outcome label, both rules texts, the close and expiration times, any early-close condition, and
 the settlement sources. It returns, through a `submit_forecast` tool call:
 
@@ -297,8 +336,8 @@ cycle, and a rejected key or model fails the cycle with a clear error.
 ## Model spend and budget
 
 Forecasts are the only thing that costs money to run; scanning Kalshi is free. Each forecast is
-priced from the token and search counts the API reports, at the list price for `CLAUDE_MODEL`
-(override with `CLAUDE_INPUT_USD_PER_MTOK` and `CLAUDE_OUTPUT_USD_PER_MTOK`), and logged as
+priced from the token and search counts the API reports, at the list price for a Claude `AI_MODEL`
+(override with `AI_INPUT_USD_PER_MTOK` and `AI_OUTPUT_USD_PER_MTOK`, which other providers require), and logged as
 `cost_usd`. With web search on, a forecast on Claude Sonnet 5.5 costs roughly $0.10 to $0.15,
 almost all of it input tokens from search results.
 
@@ -364,8 +403,10 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | - | - | - |
 | `KALSHI_BASE_URL` | demo | API root including `/trade-api/v2` |
 | `KALSHI_KEY_ID`, `KALSHI_PRIVATE_KEY_PATH` | empty | Required for live trading |
-| `ANTHROPIC_API_KEY` | none | Required |
-| `CLAUDE_MODEL` | `claude-sonnet-4-6` | Forecasting model |
+| `AI_PROVIDER` | `anthropic` | `anthropic`, or `openai` for any OpenAI-compatible API |
+| `AI_API_KEY` | none | Required, except for a local server that needs none |
+| `AI_MODEL` | `claude-sonnet-4-6` | Forecasting model; required with `AI_PROVIDER=openai` |
+| `AI_BASE_URL` | provider's own | API root for `AI_PROVIDER=openai` |
 | `DRY_RUN` | `true` | Log orders instead of sending them |
 | `BANKROLL_USD` | `100` | Capital to size against |
 | `MIN_EDGE` | `0.05` | Minimum net edge per contract, in dollars |

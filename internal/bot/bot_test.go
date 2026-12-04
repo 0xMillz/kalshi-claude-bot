@@ -244,7 +244,7 @@ type harness struct {
 
 func testConfig(dryRun bool) config.Config {
 	return config.Config{
-		ClaudeModel:          "stub-model",
+		Model:                "stub-model",
 		BankrollUSD:          1000,
 		MinEdge:              0.05,
 		MaxEdge:              0.30,
@@ -743,7 +743,7 @@ func TestMonthlyBudgetPacesForecasts(t *testing.T) {
 	cfg := testConfig(true)
 	// $30 over November's 30 days accrues at $1 a day.
 	cfg.MonthlyBudgetUSD = 30
-	cfg.ClaudeModel = "stub-model"
+	cfg.Model = "stub-model"
 	cfg.Pricing = budget.Pricing{InputPerMTok: 2, OutputPerMTok: 10, PerSearch: 0.01}
 	h := newHarness(t, cfg, false)
 	var logs strings.Builder
