@@ -22,7 +22,7 @@ Read the resolution rules literally. The market settles on the rules text, not o
 
 Start from a base rate. Ask how often events of this kind happen over a window of this length, then adjust for the specifics of this case. Check whether the condition must hold at the deadline or merely occur at any point before it.
 
-Account for the time remaining. You are given the current time and the resolution deadlines. Consider how much can still change, and whether the outcome is already partly or fully determined by things that have happened.
+Account for the time remaining. The current time is {{now}}. Each deadline in the market description is followed by how far away it is from now. Work out how long the market has left to run before you estimate: the chance of a threshold being crossed, or of an event happening, shrinks as the window closes. Consider how much can still change in that time, and whether the outcome is already partly or fully determined by things that have happened.
 
 {{knowledge}}
 
@@ -44,12 +44,37 @@ const knowledgeWithSearch = `Establish the current state of the world. Your trai
 
 const knowledgeWithoutSearch = `Be honest about what you do not know. Your training data ends before the current time and you cannot look anything up, so treat what you remember about ongoing situations as possibly stale. If the outcome depends on recent events you cannot know about (a game that has not been played, data not yet released, news since your training), keep your estimate close to the base rate and report low confidence rather than guessing.`
 
-func systemPrompt(webSearch bool) string {
+func systemPrompt(webSearch bool, now time.Time) string {
 	knowledge := knowledgeWithoutSearch
 	if webSearch {
 		knowledge = knowledgeWithSearch
 	}
-	return strings.Replace(systemPromptBase, "{{knowledge}}", knowledge, 1)
+	return strings.NewReplacer(
+		"{{knowledge}}", knowledge,
+		"{{now}}", now.UTC().Format("Monday, 2 January 2006, 15:04 UTC"),
+	).Replace(systemPromptBase)
+}
+
+func timeUntil(now, t time.Time) string {
+	d := t.Sub(now).Truncate(time.Minute)
+	if d <= 0 {
+		return "already passed"
+	}
+	unit := func(n int, name string) string {
+		if n == 1 {
+			return "1 " + name
+		}
+		return fmt.Sprintf("%d %ss", n, name)
+	}
+	days, hours, minutes := int(d.Hours())/24, int(d.Hours())%24, int(d.Minutes())%60
+	switch {
+	case days > 0:
+		return "in " + unit(days, "day") + " " + unit(hours, "hour")
+	case hours > 0:
+		return "in " + unit(hours, "hour") + " " + unit(minutes, "minute")
+	default:
+		return "in " + unit(minutes, "minute")
+	}
 }
 
 // UserPrompt renders the market for the model. It takes a MarketContext, not
@@ -63,7 +88,7 @@ func UserPrompt(m MarketContext, now time.Time) string {
 	}
 	timeLine := func(label string, t time.Time) {
 		if !t.IsZero() {
-			line(label, t.UTC().Format(time.RFC3339))
+			line(label, t.UTC().Format(time.RFC3339)+" ("+timeUntil(now, t)+")")
 		}
 	}
 

@@ -139,7 +139,7 @@ func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, 
 	params := anthropic.MessageNewParams{
 		Model:     anthropic.Model(c.model),
 		MaxTokens: maxTokens,
-		System:    []anthropic.TextBlockParam{{Text: systemPrompt(c.webSearch)}},
+		System:    []anthropic.TextBlockParam{{Text: systemPrompt(c.webSearch, now)}},
 		Messages: []anthropic.MessageParam{
 			anthropic.NewUserMessage(anthropic.NewTextBlock(UserPrompt(market, now))),
 		},

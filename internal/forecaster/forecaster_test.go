@@ -104,9 +104,9 @@ func TestUserPromptContents(t *testing.T) {
 		"Highest temperature in NYC on Nov 30, 2026? - Nov 30",
 		"Will the high temp in NYC be >60 on Nov 30, 2026?",
 		"YES outcome: 61 or above",
-		"Trading closes (UTC): 2026-12-01T04:59:00Z",
-		"Expected expiration (UTC): 2026-12-01T15:00:00Z",
-		"Latest possible expiration (UTC): 2026-12-08T15:00:00Z",
+		"Trading closes (UTC): 2026-12-01T04:59:00Z (in 1 day 6 hours)",
+		"Expected expiration (UTC): 2026-12-01T15:00:00Z (in 1 day 16 hours)",
+		"Latest possible expiration (UTC): 2026-12-08T15:00:00Z (in 8 days 16 hours)",
 		"May close early: yes - Closes when the report is published.",
 		"National Weather Service (https://www.weather.gov)",
 		"Primary resolution rules:\nIf the highest temperature",
@@ -134,7 +134,10 @@ func TestUserPromptOmitsEmptyFields(t *testing.T) {
 
 func TestSystemPrompt(t *testing.T) {
 	for _, search := range []bool{true, false} {
-		p := systemPrompt(search)
+		p := systemPrompt(search, time.Date(2026, 11, 29, 22, 10, 0, 0, time.UTC))
+		if !strings.Contains(p, "The current time is Sunday, 29 November 2026, 22:10 UTC.") {
+			t.Errorf("system prompt (search=%v) does not state the current time", search)
+		}
 		if strings.Contains(p, "{{") || strings.Contains(p, "%!") {
 			t.Errorf("system prompt (search=%v) has an unfilled placeholder", search)
 		}
@@ -143,6 +146,25 @@ func TestSystemPrompt(t *testing.T) {
 		}
 		if strings.Contains(p, "Use web search") != search {
 			t.Errorf("system prompt (search=%v) has the wrong research guidance", search)
+		}
+	}
+}
+
+func TestTimeUntil(t *testing.T) {
+	now := time.Date(2026, 11, 29, 22, 10, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		after time.Duration
+		want  string
+	}{
+		{-time.Hour, "already passed"},
+		{0, "already passed"},
+		{45 * time.Minute, "in 45 minutes"},
+		{61 * time.Minute, "in 1 hour 1 minute"},
+		{25 * time.Hour, "in 1 day 1 hour"},
+		{72*time.Hour + 30*time.Minute, "in 3 days 0 hours"},
+	} {
+		if got := timeUntil(now, now.Add(tc.after)); got != tc.want {
+			t.Errorf("timeUntil(+%s) = %q, want %q", tc.after, got, tc.want)
 		}
 	}
 }
