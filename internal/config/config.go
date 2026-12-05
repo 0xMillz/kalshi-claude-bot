@@ -51,6 +51,17 @@ type Config struct {
 	MaxDailyLossUSD       float64
 	TakerFeeRate          float64
 
+	// ForecastWeightAuto fits the trust placed in the forecast against the
+	// market price from the bot's own resolved markets. Otherwise
+	// ForecastWeight is used as given: 1 trades on the forecast alone.
+	ForecastWeightAuto bool
+	ForecastWeight     float64
+	// ForecastWeightPrior is the weight assumed before any market has
+	// resolved, and ForecastWeightPriorMarkets how many resolved markets
+	// it counts for against the fitted value.
+	ForecastWeightPrior        float64
+	ForecastWeightPriorMarkets float64
+
 	MaxSpread       float64
 	MinTimeToExpiry time.Duration
 	MaxTimeToExpiry time.Duration
@@ -148,6 +159,9 @@ func Load() (Config, error) {
 		MaxDailyLossUSD:       r.float("MAX_DAILY_LOSS_USD", 10),
 		TakerFeeRate:          r.float("TAKER_FEE_RATE", 0.07),
 
+		ForecastWeightPrior:        r.float("FORECAST_WEIGHT_PRIOR", 0.5),
+		ForecastWeightPriorMarkets: r.float("FORECAST_WEIGHT_PRIOR_MARKETS", 20),
+
 		MaxSpread:       r.float("MAX_SPREAD_CENTS", 10) / 100,
 		MinTimeToExpiry: r.duration("MIN_HOURS_TO_EXPIRY", 24, time.Hour),
 		MaxTimeToExpiry: r.duration("MAX_DAYS_TO_EXPIRY", 30, 24*time.Hour),
@@ -175,6 +189,11 @@ func Load() (Config, error) {
 		ReviewMinValueMultiple: r.float("REVIEW_MIN_VALUE_MULTIPLE", 10),
 		DBPath:                 r.str("DB_PATH", "kalshi-bot.db"),
 		LogFormat:              strings.ToLower(r.str("LOG_FORMAT", "auto")),
+	}
+	if raw := strings.ToLower(r.str("FORECAST_WEIGHT", "auto")); raw == "auto" {
+		c.ForecastWeightAuto = true
+	} else {
+		c.ForecastWeight = r.float("FORECAST_WEIGHT", 1)
 	}
 	switch c.Provider {
 	case ProviderAnthropic:
@@ -237,6 +256,9 @@ func (c Config) validate() []error {
 	check(c.MaxTotalExposurePct > 0 && c.MaxTotalExposurePct <= 1, "MAX_TOTAL_EXPOSURE_PCT must be in (0, 1]")
 	check(c.MaxRelatedExposurePct >= 0 && c.MaxRelatedExposurePct <= 1, "MAX_RELATED_EXPOSURE_PCT must be in [0, 1]; 0 disables the cap")
 	check(c.MaxDailyLossUSD > 0, "MAX_DAILY_LOSS_USD must be positive")
+	check(c.ForecastWeight >= 0 && c.ForecastWeight <= 1, "FORECAST_WEIGHT must be auto or a number from 0 to 1")
+	check(c.ForecastWeightPrior >= 0 && c.ForecastWeightPrior <= 1, "FORECAST_WEIGHT_PRIOR must be from 0 to 1")
+	check(c.ForecastWeightPriorMarkets >= 0, "FORECAST_WEIGHT_PRIOR_MARKETS must not be negative")
 	check(c.TakerFeeRate >= 0 && c.TakerFeeRate < 1, "TAKER_FEE_RATE must be in [0, 1)")
 	check(c.MaxSpread > 0 && c.MaxSpread < 1, "MAX_SPREAD_CENTS must be between 0 and 100")
 	check(c.MinTimeToExpiry >= 0, "MIN_HOURS_TO_EXPIRY must not be negative")

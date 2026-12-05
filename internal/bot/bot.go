@@ -58,6 +58,7 @@ type Bot struct {
 	transferPoll time.Duration
 
 	outcomesCheckedAt time.Time
+	weights           strategy.Weights
 
 	events map[string]cached[kalshi.Event]
 	series map[string]cached[kalshi.Series]
@@ -232,6 +233,9 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	now := started.UTC()
 
 	b.updateOutcomesIfDue(ctx, now)
+	if err := b.refreshWeights(ctx); err != nil {
+		return err
+	}
 	var held positionStats
 	if !b.cfg.DryRun {
 		b.reconcileOrders(ctx, now)
@@ -845,6 +849,78 @@ func (b *Bot) heldGroups(ctx context.Context, ticker, eventTicker string, now ti
 	return b.relatedGroups(ctx, eventTicker, now)
 }
 
+// eventFor returns a held market's event ticker, looking it up when the
+// order history does not have it. It returns "" if the lookup fails.
+func (b *Bot) eventFor(ctx context.Context, ticker, eventTicker string) string {
+	if eventTicker != "" {
+		return eventTicker
+	}
+	if known := b.eventOf[ticker]; known != "" {
+		return known
+	}
+	m, err := b.client.GetMarket(ctx, ticker)
+	if err != nil {
+		return ""
+	}
+	b.eventOf[ticker] = m.EventTicker
+	return m.EventTicker
+}
+
+// refreshWeights refits how far forecasts are trusted against prices from
+// the markets that have resolved so far.
+func (b *Bot) refreshWeights(ctx context.Context) error {
+	if !b.cfg.ForecastWeightAuto {
+		return nil
+	}
+	weights, err := b.fitWeights(ctx)
+	if err != nil {
+		return err
+	}
+	if weights.N != b.weights.N || weights.Overall != b.weights.Overall {
+		b.log.Info("forecast weight fitted from resolved markets", "markets", weights.N,
+			"overall_weight", round4(weights.Overall))
+	}
+	b.weights = weights
+	return nil
+}
+
+func (b *Bot) fitWeights(ctx context.Context) (strategy.Weights, error) {
+	resolved, err := b.store.ResolvedForecasts(ctx)
+	if err != nil {
+		return strategy.Weights{}, err
+	}
+	// Each market counts once, on its first forecast, as in the report.
+	seen := make(map[string]bool)
+	var samples []strategy.Sample
+	for _, f := range resolved {
+		if seen[f.Ticker] {
+			continue
+		}
+		seen[f.Ticker] = true
+		samples = append(samples, strategy.Sample{
+			Category: f.Outcome.Category, Model: f.Probability, Market: f.YesMid,
+			Yes: f.Outcome.Result == store.ResultYes,
+		})
+	}
+	return strategy.FitWeights(samples, b.cfg.ForecastWeightPrior, b.cfg.ForecastWeightPriorMarkets), nil
+}
+
+// forecastWeight is the trust placed in the forecast for this market
+// against its price. A market whose category cannot be looked up gets the
+// overall weight.
+func (b *Bot) forecastWeight(ctx context.Context, m kalshi.Market, now time.Time) float64 {
+	if !b.cfg.ForecastWeightAuto {
+		return b.cfg.ForecastWeight
+	}
+	meta, err := b.metadata(ctx, m, now)
+	if err != nil {
+		b.log.Debug("could not look up market category for its forecast weight; using the overall weight",
+			"ticker", m.Ticker, "error", err)
+		return b.weights.Overall
+	}
+	return b.weights.For(meta.series.Category)
+}
+
 // inExcludedCategory checks the market's series against EXCLUDE_CATEGORIES.
 // The market listing carries no category, so this costs an event and a series
 // lookup the first time each is seen.
@@ -994,11 +1070,15 @@ func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastR
 		ExposureBudget: math.Min(acct.exposureBudget(b.cfg.MaxTotalExposurePct), b.relatedBudget(acct, groups)),
 	}
 
+	weight := b.forecastWeight(ctx, m, now)
+
 	// The listing quote can lag by seconds but costs nothing, so it screens
 	// out the common no-edge case before an orderbook request is spent.
 	in.Quote = listingQuote(m)
+	in.Probability = strategy.Blend(rec.Probability, in.Quote.YesMid(), weight)
 	if d := b.params.Decide(in); !d.Trade {
-		b.log.Debug("no trade", "ticker", m.Ticker, "reason", d.Reason, "probability", rec.Probability)
+		b.log.Debug("no trade", "ticker", m.Ticker, "reason", d.Reason, "probability", rec.Probability,
+			"forecast_weight", round4(weight), "blended_probability", round4(in.Probability))
 		return false
 	}
 
@@ -1009,10 +1089,12 @@ func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastR
 	}
 	quote, yesAsk, noAsk := bookQuote(ob)
 	in.Quote = quote
+	in.Probability = strategy.Blend(rec.Probability, quote.YesMid(), weight)
 	d := b.params.Decide(in)
 	if !d.Trade {
 		b.log.Info("no trade after checking the live orderbook", "ticker", m.Ticker, "reason", d.Reason,
-			"probability", rec.Probability, "yes_ask", quote.YesAsk, "no_ask", quote.NoAsk)
+			"probability", rec.Probability, "forecast_weight", round4(weight),
+			"blended_probability", round4(in.Probability), "yes_ask", quote.YesAsk, "no_ask", quote.NoAsk)
 		return false
 	}
 	price := yesAsk.Price
@@ -1049,6 +1131,7 @@ func (b *Bot) execute(ctx context.Context, m kalshi.Market, rec store.ForecastRe
 	attrs := []any{
 		"ticker", m.Ticker, "side", d.Side, "contracts", d.Contracts, "limit_price", price.String(),
 		"cost_usd", round2(d.Cost()), "fee_usd", d.Fee, "probability_yes", rec.Probability,
+		"blended_win_probability", round4(d.WinProb),
 		"net_edge", round4(d.NetEdge), "kelly_full", round4(d.KellyFull), "stake_fraction", round4(d.StakeFraction),
 		"client_order_id", order.ClientOrderID,
 	}

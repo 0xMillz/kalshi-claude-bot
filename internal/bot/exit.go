@@ -124,9 +124,10 @@ func (b *Bot) ownPosition(ctx context.Context, ticker string, side kalshi.Side, 
 	return own, true
 }
 
-// exit sells a position if the best bid, after the fee, is above the
-// forecast probability of that side winning. It reports whether an order
-// was recorded.
+// exit sells a position if the best bid, after the fee, is above what the
+// position is judged to be worth: the forecast probability of that side
+// winning, blended with the market's own mid price. It reports whether an
+// order was recorded.
 func (b *Bot) exit(ctx context.Context, ticker string, side kalshi.Side, own ownedPosition, now time.Time) bool {
 	contracts := own.contracts
 	rec, ok, err := b.store.LatestForecast(ctx, ticker)
@@ -137,9 +138,9 @@ func (b *Bot) exit(ctx context.Context, ticker string, side kalshi.Side, own own
 	if !ok || rec.Error != "" {
 		return false
 	}
-	winProb := rec.Probability
+	forecastWin := rec.Probability
 	if side == kalshi.SideNo {
-		winProb = 1 - rec.Probability
+		forecastWin = 1 - rec.Probability
 	}
 
 	ob, err := b.client.GetOrderbook(ctx, ticker, orderbookDepth)
@@ -148,12 +149,21 @@ func (b *Bot) exit(ctx context.Context, ticker string, side kalshi.Side, own own
 		return false
 	}
 	bid, ok := ob.BestYesBid()
+	other, otherOK := ob.BestNoBid()
 	if side == kalshi.SideNo {
-		bid, ok = ob.BestNoBid()
+		bid, other, ok, otherOK = other, bid, otherOK, ok
 	}
 	if !ok {
 		return false
 	}
+	// With nobody bidding the other side there is no ask, and the bid is
+	// the only price the market gives.
+	mid := bid.Price.Float()
+	if otherOK {
+		mid = (mid + 1 - other.Price.Float()) / 2
+	}
+	weight := b.forecastWeight(ctx, kalshi.Market{Ticker: ticker, EventTicker: b.eventFor(ctx, ticker, own.eventTicker)}, now)
+	winProb := strategy.Blend(forecastWin, mid, weight)
 	contracts = min(contracts, bid.Size.Whole())
 	if contracts < 1 {
 		return false
@@ -165,7 +175,8 @@ func (b *Bot) exit(ctx context.Context, ticker string, side kalshi.Side, own own
 	net := price - fee/float64(contracts)
 	if net <= winProb {
 		b.log.Debug("holding position", "ticker", ticker, "side", side, "bid", bid.Price.String(),
-			"net_after_fee", round4(net), "forecast_win_probability", round4(winProb))
+			"net_after_fee", round4(net), "forecast_win_probability", round4(forecastWin),
+			"forecast_weight", round4(weight), "blended_win_probability", round4(winProb))
 		return false
 	}
 
@@ -193,7 +204,8 @@ func (b *Bot) exit(ctx context.Context, ticker string, side kalshi.Side, own own
 	}
 	attrs := []any{
 		"ticker", ticker, "side", side, "contracts", contracts, "limit_price", bid.Price.String(),
-		"forecast_win_probability", round4(winProb), "net_after_fee", round4(net),
+		"forecast_win_probability", round4(forecastWin), "forecast_weight", round4(weight),
+		"blended_win_probability", round4(winProb), "net_after_fee", round4(net),
 		"client_order_id", order.ClientOrderID,
 	}
 	if err := b.store.InsertOrder(ctx, record); err != nil {

@@ -125,6 +125,11 @@ func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
 		"kelly_fraction", cfg.KellyFraction, "max_bet_pct", cfg.MaxBetPct,
 		"max_daily_loss_usd", cfg.MaxDailyLossUSD, "poll_interval", cfg.PollInterval, "db", cfg.DBPath,
 	}
+	if cfg.ForecastWeightAuto {
+		attrs = append(attrs, "forecast_weight", "auto")
+	} else {
+		attrs = append(attrs, "forecast_weight", cfg.ForecastWeight)
+	}
 	if cfg.MonthlyBudgetUSD > 0 {
 		attrs = append(attrs, "monthly_budget_usd", cfg.MonthlyBudgetUSD)
 	}

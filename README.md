@@ -26,8 +26,10 @@ Every `POLL_INTERVAL_SECONDS` the bot runs one cycle:
    before they close are never traded at that setting.
 4. **Forecast**. Reuse the cached forecast if it is still fresh; otherwise ask the model, within
    the per-cycle, per-event and per-day budgets. The model never sees the price.
-5. **Decide**. Compute the fee-adjusted edge on YES and on NO, take the better side, and size it.
-   This runs first against the listing quote, then again against a fresh orderbook.
+5. **Decide**. Blend the forecast with the market's mid price, by a weight fitted from how the
+   bot's past forecasts scored against prices. Compute the fee-adjusted edge of that blend on YES
+   and on NO, take the better side, and size it. This runs first against the listing quote, then
+   again against a fresh orderbook.
 6. **Execute**. Record the decision in SQLite, then either log it (`DRY_RUN=true`) or submit an
    immediate-or-cancel limit order at the top-of-book price.
 
@@ -205,10 +207,14 @@ By default the bot only buys, and every position is held until its market settle
 
 With `SELL_ABOVE_FORECAST=true`, each live cycle starts by checking the positions the bot opened.
 For each one it reads the best bid on the side held and the latest stored forecast for that
-market. If the bid, less the taker fee, is above the forecast probability of that side winning,
-the position is worth more sold than held, and the bot sells into that bid with an
+market. If the bid, less the taker fee, is above what the position is judged to be worth, the
+position is worth more sold than held, and the bot sells into that bid with an
 immediate-or-cancel, reduce-only order. A position larger than the bid is sold over several cycles.
 
+- "Worth" is the forecast probability of that side winning, blended with the side's mid price by
+  the same weight as for buying (see [Weighing the forecast against the price](#weighing-the-forecast-against-the-price)).
+  The less the forecast is trusted, the closer that is to the mid, which is always above what a
+  sale nets, so a position is sold less readily. At a weight of 0 nothing is sold or reviewed.
 - Only contracts the bot bought are sold. A position opened by hand is left alone.
 - Without `REVIEW_POSITIONS`, the forecast is the one that justified the buy, so the exit does
   not react to news the model has not seen.
@@ -252,15 +258,53 @@ traded resolved, stores the results, and prints a Markdown report:
   better than the price it trades against.
 - **Calibration.** How often markets given, say, 20 to 40% resolved YES.
 - **By category.**
+- **Weight given to the forecast.** The weight each category's orders are sized on, and the weight
+  that would have scored best.
 - **Trading.** Profit on resolved markets, live and paper separately, after fees.
 
 Each market counts once, on its first forecast. A running bot also records outcomes hourly, so
 results are kept even after Kalshi archives a market. With fewer than 100 resolved markets the
 report says so, and its figures should not be read as evidence either way.
 
+## Weighing the forecast against the price
+
+A forecast that differs from the price is not an edge unless the forecast is the better of the
+two, and a liquid market's price is hard to beat. So orders are not sized on the model's
+probability directly but on a blend:
+
+```
+p = w × forecast + (1 - w) × YES mid price
+```
+
+`w` is the weight on the forecast. At 1 the bot trades on the forecast alone; at 0 it agrees with
+the price and never trades. The model is still never shown the price: the blend happens after the
+forecast is made.
+
+With `FORECAST_WEIGHT=auto` (the default) the weight comes from the bot's own record. On the
+markets that have resolved, each counted once on its first forecast, it finds the weight that
+would have given the blend the lowest squared error against the outcomes, limited to 0 to 1. That
+"best fit" is then pulled toward a starting value so that a handful of markets cannot swing it:
+
+```
+overall weight  = (n × best fit + k × FORECAST_WEIGHT_PRIOR) / (n + k)
+category weight = (n_c × category best fit + k × overall weight) / (n_c + k)
+```
+
+`n` is the number of resolved markets, and `k` is `FORECAST_WEIGHT_PRIOR_MARKETS` (20). A category
+with no resolved markets uses the overall weight, and a new database starts at
+`FORECAST_WEIGHT_PRIOR` (0.5). The fit is redone every cycle as outcomes come in, and `-report`
+prints the current weights.
+
+At a low weight the bot trades rarely, and only when the forecast is far from the price: at a
+weight of 0.2 and a price of 50¢, the forecast has to be above roughly 90% or below 10% to leave a
+5¢ edge after the fee. The weight rises only if forecasts start beating prices on new markets.
+
+`FORECAST_WEIGHT` also takes a fixed number from 0 to 1. `FORECAST_WEIGHT=1` restores trading on
+the forecast alone.
+
 ## The decision in detail
 
-For a forecast probability `p` of YES, a YES ask `a_yes` and a NO ask `a_no` (the NO ask is one
+For a probability `p` of YES (the blend above), a YES ask `a_yes` and a NO ask `a_no` (the NO ask is one
 minus the best YES bid):
 
 | | YES | NO |
@@ -294,7 +338,7 @@ $50, which buys 96 contracts for $48.00 plus $1.68 in fees.
 A trade is skipped when:
 
 - settlement risk is `high`, or the model reports `low` confidence in its own information;
-- the gross edge exceeds `MAX_EDGE` (a 30-point disagreement with a liquid market usually means the
+- the gross edge of the blend exceeds `MAX_EDGE` (a 30-point disagreement with a liquid market usually means the
   model is missing news, not that it found free money);
 - the spread, time to expiry, or volume limits fail;
 - there is no size at the ask, no cash, or no room under `MAX_TOTAL_EXPOSURE_PCT` or
@@ -410,6 +454,7 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `DRY_RUN` | `true` | Log orders instead of sending them |
 | `BANKROLL_USD` | `100` | Capital to size against |
 | `MIN_EDGE` | `0.05` | Minimum net edge per contract, in dollars |
+| `FORECAST_WEIGHT` | `auto` | Weight on the forecast against the price: fitted from resolved markets, or a fixed 0 to 1 |
 | `KELLY_FRACTION` | `0.25` | Share of full Kelly |
 | `MAX_BET_PCT` | `0.02` | Per-position cap, share of bankroll |
 | `MAX_DAILY_LOSS_USD` | `10` | Circuit breaker threshold |

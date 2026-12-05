@@ -39,8 +39,32 @@ type Trade struct {
 	Won bool
 }
 
+// Weight is how far forecasts are trusted against market prices on one set
+// of resolved markets.
+type Weight struct {
+	Category string
+	N        int
+	// Fitted is the weight that would have scored best on these markets;
+	// Used is what the bot trades on after allowing for the sample size.
+	Fitted, Used float64
+}
+
+// Trust is the weighting between forecast and price that orders are sized on.
+type Trust struct {
+	// Fixed is set when the weight is a configured constant, in which case
+	// the fitted figures are shown for comparison only.
+	Fixed        bool
+	FixedWeight  float64
+	Prior        float64
+	PriorMarkets float64
+	Overall      Weight
+	Categories   []Weight
+}
+
 type Input struct {
 	GeneratedAt time.Time
+	// Trust is nil when the weighting is not being reported.
+	Trust *Trust
 	// Forecasts must be ordered oldest first.
 	Forecasts []Forecast
 	Trades    []Trade
@@ -342,6 +366,30 @@ func Render(w io.Writer, r Report) error {
 		p("| %s | %d | %.4f | %.4f | %d of %d |\n", c.Category, c.N, c.Brier, c.MarketBrier, c.Closer, c.N)
 	}
 	p("\n")
+
+	if t := r.Trust; t != nil {
+		p("## Weight given to the forecast\n\n")
+		p("Orders are sized on a blend of the forecast and the market's mid price. A weight of 100%% trades on the forecast alone; at 0%% the bot agrees with the price and never trades. ")
+		p("\"Best fit\" is the weight that would have scored best on the resolved markets. ")
+		if t.Fixed {
+			p("FORECAST_WEIGHT is set to %.0f%%, so that is what is used; the fitted figures are for comparison.\n\n", t.FixedWeight*100)
+		} else {
+			p("\"Used\" pulls that toward a starting value of %.0f%%, which counts as %.0f markets, and pulls each category toward the overall figure in the same way.\n\n",
+				t.Prior*100, t.PriorMarkets)
+		}
+		p("| | Markets | Best fit | Used |\n| - | - | - | - |\n")
+		used := func(w Weight) float64 {
+			if t.Fixed {
+				return t.FixedWeight
+			}
+			return w.Used
+		}
+		p("| Overall | %d | %.0f%% | %.0f%% |\n", t.Overall.N, t.Overall.Fitted*100, used(t.Overall)*100)
+		for _, c := range t.Categories {
+			p("| %s | %d | %.0f%% | %.0f%% |\n", cmp.Or(c.Category, "Unknown"), c.N, c.Fitted*100, used(c)*100)
+		}
+		p("\n")
+	}
 
 	p("## Trading on resolved markets\n\n")
 	if r.Live.Positions == 0 && r.Paper.Positions == 0 {

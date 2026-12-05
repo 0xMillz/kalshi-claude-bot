@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"kalshi-claude-bot/internal/budget"
+	"kalshi-claude-bot/internal/forecaster"
 	"kalshi-claude-bot/internal/kalshi"
 	"kalshi-claude-bot/internal/store"
+	"kalshi-claude-bot/internal/strategy"
 )
 
 const (
@@ -98,6 +100,19 @@ func (b *Bot) review(ctx context.Context, ticker string, side kalshi.Side, contr
 		// position's value at the bid, whatever prompted the review.
 		b.log.Debug("position too small to review", "ticker", ticker, "reason", reason,
 			"value_usd", round2(value), "review_cost_usd", round4(estimate))
+		return false, 0, nil
+	}
+	sideMid := yesMid(m)
+	if side == kalshi.SideNo {
+		sideMid = 1 - sideMid
+	}
+	weight := b.forecastWeight(ctx, m, now)
+	net := bid.Float() - strategy.FeePerContract(last.FeeRate, bid.Float())
+	if net <= strategy.Blend(forecaster.MinProbability, sideMid, weight) {
+		// The exit rule sells only above the blended value, and with this
+		// little weight on the forecast not even the lowest one gets there.
+		b.log.Debug("no forecast could lead to a sale; not reviewing", "ticker", ticker, "reason", reason,
+			"forecast_weight", round4(weight))
 		return false, 0, nil
 	}
 	if pace != nil && pace.Blocked() != "" {

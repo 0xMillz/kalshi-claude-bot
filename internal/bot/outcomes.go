@@ -121,5 +121,18 @@ func (b *Bot) Report(ctx context.Context, w io.Writer) error {
 			Won: o.Side == o.Result,
 		})
 	}
+	weights, err := b.fitWeights(ctx)
+	if err != nil {
+		return err
+	}
+	in.Trust = &report.Trust{
+		Fixed: !b.cfg.ForecastWeightAuto, FixedWeight: b.cfg.ForecastWeight,
+		Prior: b.cfg.ForecastWeightPrior, PriorMarkets: b.cfg.ForecastWeightPriorMarkets,
+		Overall: report.Weight{N: weights.N, Fitted: weights.Fitted, Used: weights.Overall},
+	}
+	for _, c := range weights.Categories {
+		in.Trust.Categories = append(in.Trust.Categories,
+			report.Weight{Category: c.Category, N: c.N, Fitted: c.Fitted, Used: c.Weight})
+	}
 	return report.Render(w, report.Build(in))
 }

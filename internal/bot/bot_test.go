@@ -245,6 +245,7 @@ type harness struct {
 func testConfig(dryRun bool) config.Config {
 	return config.Config{
 		Model:                "stub-model",
+		ForecastWeight:       1,
 		BankrollUSD:          1000,
 		MinEdge:              0.05,
 		MaxEdge:              0.30,
@@ -1063,6 +1064,93 @@ func TestPriceMoveReviewsAPositionWorthReviewing(t *testing.T) {
 	h.cycle(t)
 	if got := h.fc.called(); len(got) != 2 {
 		t.Errorf("forecaster calls = %v, want a review after the price move", got)
+	}
+}
+
+func TestForecastWeightShrinksTheEdgeTowardThePrice(t *testing.T) {
+	cfg := testConfig(false)
+	cfg.ForecastWeight = 0.25
+	h := newHarness(t, cfg, true)
+	h.kalshi.markets = []fakeMarket{liquidMarket("NEAR"), liquidMarket("FAR")}
+	// Against a 0.46 mid, a 30% forecast blends to 42% and a 2% one to 35%.
+	// Only the second leaves NO at 0.56 worth buying after the fee.
+	h.fc.forecasts["NEAR"] = forecast(0.30)
+	h.fc.forecasts["FAR"] = forecast(0.02)
+
+	h.cycle(t)
+	orders := h.kalshi.orders()
+	if len(orders) != 1 || orders[0]["ticker"] != "FAR" {
+		t.Fatalf("orders = %v, want one on FAR", orders)
+	}
+	recorded, err := h.store.OrdersSince(context.Background(), testNow.Add(-time.Hour), false)
+	if err != nil || len(recorded) != 1 {
+		t.Fatalf("recorded orders = %v, err = %v", recorded, err)
+	}
+	// The order keeps the model's own probability; the edge is the blended one.
+	if o := recorded[0]; o.Probability != 0.02 || o.NetEdge < 0.05 || o.NetEdge > 0.09 {
+		t.Errorf("probability = %v, net edge = %v", o.Probability, o.NetEdge)
+	}
+}
+
+func TestPositionIsHeldWhenThePriceIsTrustedOverTheForecast(t *testing.T) {
+	h := heldNo(t)
+	h.bot.cfg.ForecastWeight = 0.1
+	// NO bids 0.80 against a 70% forecast, which alone would sell. Blended
+	// with the 0.81 mid the position is worth 0.799, more than the bid nets.
+	h.kalshi.markets[0].yesBid, h.kalshi.markets[0].yesAsk = "0.1800", "0.2000"
+
+	h.cycle(t)
+	if n := len(h.kalshi.orders()); n != 1 {
+		t.Errorf("sent %d orders, want only the original buy", n)
+	}
+}
+
+func TestPositionIsNotReviewedWhenNoForecastCouldSellIt(t *testing.T) {
+	h := heldNo(t, withReviews)
+	h.bot.cfg.ForecastWeight = 0
+	*h.clock = testNow.Add(25 * time.Hour)
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 1 {
+		t.Errorf("forecaster calls = %v, want no review while the forecast carries no weight", got)
+	}
+}
+
+func TestForecastWeightIsFittedFromResolvedMarkets(t *testing.T) {
+	cfg := testConfig(false)
+	cfg.ForecastWeightAuto = true
+	cfg.ForecastWeightPrior = 1
+	cfg.ForecastWeightPriorMarkets = 2
+	h := newHarness(t, cfg, true)
+	h.kalshi.markets = []fakeMarket{liquidMarket("WRONG"), liquidMarket("NEXT")}
+	h.fc.forecasts["WRONG"] = forecast(0.30)
+	h.fc.forecasts["NEXT"] = forecast(0.30)
+	h.kalshi.markets[1].expires = testNow.Add(100 * 24 * time.Hour)
+	h.cycle(t)
+	if n := len(h.kalshi.orders()); n != 1 {
+		t.Fatalf("sent %d orders, want one while the weight is still the prior of 1", n)
+	}
+
+	// WRONG resolves YES: the 46% price was nearer than the 30% forecast,
+	// so the best-fitting weight is 0.
+	h.kalshi.markets[0].result = "yes"
+	var out strings.Builder
+	if err := h.bot.Report(context.Background(), &out); err != nil {
+		t.Fatal(err)
+	}
+	// Overall (1*0 + 2*1)/3, and the category pulled toward that again.
+	for _, want := range []string{"| Overall | 1 | 0% | 67% |", "| Test | 1 | 0% | 44% |"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("report is missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// At 44% weight the same 30% forecast blends to 39%, too close to the
+	// price to trade.
+	h.kalshi.markets[1].expires = testNow.Add(48 * time.Hour)
+	h.kalshi.positions = nil
+	h.cycle(t)
+	if n := len(h.kalshi.orders()); n != 1 {
+		t.Errorf("sent %d orders, want no second order once the weight has dropped", n)
 	}
 }
 

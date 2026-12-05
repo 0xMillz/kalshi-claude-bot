@@ -12,7 +12,7 @@ import (
 var allKeys = []string{
 	"KALSHI_BASE_URL", "KALSHI_KEY_ID", "KALSHI_PRIVATE_KEY_PATH", "ANTHROPIC_API_KEY", "CLAUDE_MODEL",
 	"AI_PROVIDER", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL", "AI_EFFORT", "AI_WEB_SEARCH", "AI_MAX_SEARCHES",
-	"AI_INPUT_USD_PER_MTOK", "AI_OUTPUT_USD_PER_MTOK", "CLAUDE_INPUT_USD_PER_MTOK", "CLAUDE_OUTPUT_USD_PER_MTOK", "MONTHLY_BUDGET_USD",
+	"FORECAST_WEIGHT", "FORECAST_WEIGHT_PRIOR", "FORECAST_WEIGHT_PRIOR_MARKETS", "AI_INPUT_USD_PER_MTOK", "AI_OUTPUT_USD_PER_MTOK", "CLAUDE_INPUT_USD_PER_MTOK", "CLAUDE_OUTPUT_USD_PER_MTOK", "MONTHLY_BUDGET_USD",
 	"CLAUDE_EFFORT", "CLAUDE_WEB_SEARCH", "CLAUDE_MAX_SEARCHES", "BANKROLL_USD", "MIN_EDGE", "MAX_EDGE",
 	"KELLY_FRACTION", "MAX_BET_PCT", "MAX_TOTAL_EXPOSURE_PCT", "MAX_DAILY_LOSS_USD", "TAKER_FEE_RATE",
 	"MAX_SPREAD_CENTS", "MIN_HOURS_TO_EXPIRY", "MAX_DAYS_TO_EXPIRY", "MIN_VOLUME_24H", "SERIES_TICKERS",
@@ -139,6 +139,32 @@ func TestOpenAIProvider(t *testing.T) {
 		setEnv(t, vars)
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%v: err = %v, want %q", vars, err, want)
+		}
+	}
+}
+
+func TestForecastWeight(t *testing.T) {
+	setEnv(t, map[string]string{"AI_API_KEY": "k"})
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.ForecastWeightAuto || c.ForecastWeightPrior != 0.5 || c.ForecastWeightPriorMarkets != 20 {
+		t.Errorf("defaults: auto=%v prior=%v markets=%v", c.ForecastWeightAuto, c.ForecastWeightPrior, c.ForecastWeightPriorMarkets)
+	}
+
+	setEnv(t, map[string]string{"AI_API_KEY": "k", "FORECAST_WEIGHT": "0.3"})
+	if c, err = Load(); err != nil || c.ForecastWeightAuto || c.ForecastWeight != 0.3 {
+		t.Errorf("fixed weight: auto=%v weight=%v err=%v", c.ForecastWeightAuto, c.ForecastWeight, err)
+	}
+
+	for _, bad := range []map[string]string{
+		{"FORECAST_WEIGHT": "1.2"}, {"FORECAST_WEIGHT": "often"}, {"FORECAST_WEIGHT_PRIOR": "2"}, {"FORECAST_WEIGHT_PRIOR_MARKETS": "-1"},
+	} {
+		bad["AI_API_KEY"] = "k"
+		setEnv(t, bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "FORECAST_WEIGHT") {
+			t.Errorf("%v: err = %v", bad, err)
 		}
 	}
 }

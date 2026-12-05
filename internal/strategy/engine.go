@@ -108,8 +108,12 @@ type Quote struct {
 // minus the NO ask.
 func (q Quote) Spread() float64 { return q.YesAsk + q.NoAsk - 1 }
 
+// YesMid is the midpoint of the YES bid and ask.
+func (q Quote) YesMid() float64 { return (q.YesAsk + 1 - q.NoAsk) / 2 }
+
 type Input struct {
-	// Probability is the forecast probability that the market resolves YES.
+	// Probability is the probability that the market resolves YES that the
+	// order is sized on: the forecast, or its blend with the market price.
 	Probability   float64
 	HighRisk      bool
 	MediumRisk    bool
