@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -236,5 +237,49 @@ func TestOpenAddsActionColumnToAnOlderDatabase(t *testing.T) {
 	}
 	if len(fills) != 2 || fills[0].Action != ActionBuy || fills[1].Action != ActionSell {
 		t.Errorf("fills = %+v", fills)
+	}
+}
+
+func TestScreensAreKeptApartFromForecasts(t *testing.T) {
+	s, ctx := open(t), context.Background()
+	screen := ForecastRecord{Stage: StageScreen, Ticker: "T", Model: "small", Probability: 0.3, SettlementRisk: "low",
+		Confidence: "high", InputTokens: 100, OutputTokens: 10, EvaluatedAt: t0.Add(time.Hour)}
+	full := ForecastRecord{Ticker: "T", Model: "large", Probability: 0.4, SettlementRisk: "low",
+		Confidence: "high", InputTokens: 1000, OutputTokens: 100, EvaluatedAt: t0}
+	for _, r := range []ForecastRecord{screen, full, {Stage: StageScreen, Ticker: "SCREENED-OUT", Model: "small", EvaluatedAt: t0}} {
+		if err := s.SaveForecast(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got, found, err := s.LatestForecast(ctx, "T"); err != nil || !found || got != full {
+		t.Errorf("latest forecast = %+v, found=%v err=%v; want the full forecast despite the newer screen", got, found, err)
+	}
+	if got, found, err := s.LatestScreen(ctx, "T"); err != nil || !found || got != screen {
+		t.Errorf("latest screen = %+v, found=%v err=%v", got, found, err)
+	}
+	if _, found, err := s.LatestForecast(ctx, "SCREENED-OUT"); err != nil || found {
+		t.Errorf("a screened-out market has a forecast: found=%v err=%v", found, err)
+	}
+
+	totals, err := s.Totals(ctx)
+	if err != nil || totals.Forecasts != 1 || totals.ForecastMarkets != 1 {
+		t.Errorf("totals = %+v, err = %v; screens are not forecasts", totals, err)
+	}
+	pending, err := s.UnresolvedMarkets(ctx)
+	if err != nil || len(pending) != 1 || pending[0].Ticker != "T" {
+		t.Errorf("unresolved = %+v, err = %v; a screened-out market has nothing to score", pending, err)
+	}
+	// Screens are still model calls, for the daily limit and for cost.
+	if n, err := s.CountModelCallsSince(ctx, t0.Add(-time.Hour)); err != nil || n != 3 {
+		t.Errorf("model calls = %d, err = %v; want 3", n, err)
+	}
+	usage, err := s.UsageSince(ctx, t0.Add(-time.Hour))
+	want := []Usage{
+		{Model: "large", Calls: 1, InputTokens: 1000, OutputTokens: 100},
+		{Model: "small", Stage: StageScreen, Calls: 2, InputTokens: 100, OutputTokens: 10},
+	}
+	if err != nil || !slices.Equal(usage, want) {
+		t.Errorf("usage = %+v, err = %v\nwant    %+v", usage, err, want)
 	}
 }

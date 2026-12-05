@@ -414,3 +414,24 @@ func TestClaudeForecastRecoversFromUnknownToolCall(t *testing.T) {
 		t.Errorf("error = %v, want one that lists the response content", err)
 	}
 }
+
+func TestClaudeHaikuGetsTheBasicSearchTool(t *testing.T) {
+	api := &fakeAPI{t: t, responses: []string{message("tool_use", forecastCall)}}
+	srv := httptest.NewServer(api)
+	t.Cleanup(srv.Close)
+	c := NewClaude(ClaudeConfig{APIKey: "test-key", Model: "claude-haiku-5-5", WebSearch: true, MaxSearches: 1, BaseURL: srv.URL})
+	if _, err := c.Forecast(context.Background(), sampleMarket()); err != nil {
+		t.Fatal(err)
+	}
+	tools, _ := api.requests[0]["tools"].([]any)
+	if len(tools) != 2 {
+		t.Fatalf("tools = %v", tools)
+	}
+	search, _ := tools[1].(map[string]any)
+	if search["type"] != "web_search_20250305" || search["max_uses"] != float64(1) {
+		t.Errorf("web search tool = %v", search)
+	}
+	if blocked, _ := json.Marshal(search["blocked_domains"]); !strings.Contains(string(blocked), "kalshi.com") {
+		t.Errorf("prediction-market sites are not blocked from search: %s", blocked)
+	}
+}

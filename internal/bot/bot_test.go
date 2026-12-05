@@ -1220,3 +1220,142 @@ func TestReportScoresForecastsOnceTheirMarketsResolve(t *testing.T) {
 		t.Errorf("second update recorded %d outcomes, err %v; want none", n, err)
 	}
 }
+
+func TestMarketIsNotForecastWhenNoForecastCouldTrade(t *testing.T) {
+	cfg := testConfig(true)
+	cfg.ForecastWeight = 0.1
+	h := newHarness(t, cfg, false)
+	// At a tenth of the weight, even a 1% forecast blends to 41.5% against
+	// MID's 0.46 mid, which leaves NO at 0.56 short of the minimum edge. A
+	// 99% forecast of LONGSHOT blends to 12% against a 0.03 ask.
+	longshot := liquidMarket("LONGSHOT")
+	longshot.yesBid, longshot.yesAsk = "0.0200", "0.0300"
+	h.kalshi.markets = []fakeMarket{liquidMarket("MID"), longshot}
+	h.fc.forecasts["MID"] = forecast(0.01)
+	h.fc.forecasts["LONGSHOT"] = forecast(0.03)
+
+	h.cycle(t)
+	if got := h.fc.called(); len(got) != 1 || got[0] != "LONGSHOT" {
+		t.Errorf("forecaster calls = %v, want only LONGSHOT", got)
+	}
+}
+
+func withScreener(h *harness) *stubForecaster {
+	screen := &stubForecaster{forecasts: make(map[string]forecaster.Forecast)}
+	h.bot.SetScreener(screen)
+	return screen
+}
+
+func TestScreenDecidesWhichMarketsGetAFullForecast(t *testing.T) {
+	cfg := testConfig(true)
+	cfg.ScreenEdgeShare = 0.5
+	h := newHarness(t, cfg, false)
+	screen := withScreener(h)
+	h.kalshi.markets = []fakeMarket{liquidMarket("PASS"), liquidMarket("FAIL"), liquidMarket("BROKEN")}
+	screen.forecasts["PASS"] = forecast(0.20)
+	screen.forecasts["FAIL"] = forecast(0.46)
+	for _, ticker := range []string{"PASS", "FAIL", "BROKEN"} {
+		h.fc.forecasts[ticker] = forecast(0.30)
+	}
+
+	h.cycle(t)
+	if got := screen.called(); len(got) != 3 {
+		t.Errorf("screening calls = %v, want one per market", got)
+	}
+	if got := h.fc.called(); len(got) != 1 || got[0] != "PASS" {
+		t.Fatalf("full forecasts = %v, want only PASS", got)
+	}
+	ctx := context.Background()
+	if _, found, err := h.store.LatestForecast(ctx, "FAIL"); err != nil || found {
+		t.Errorf("a screen was stored as a full forecast: found=%v err=%v", found, err)
+	}
+	if rec, found, err := h.store.LatestScreen(ctx, "FAIL"); err != nil || !found || rec.Probability != 0.46 {
+		t.Errorf("screen = %+v, found=%v err=%v", rec, found, err)
+	}
+	orders, err := h.store.OrdersSince(ctx, testNow.Add(-time.Hour), true)
+	if err != nil || len(orders) != 1 || orders[0].Ticker != "PASS" || orders[0].Probability != 0.30 {
+		t.Errorf("orders = %+v, err = %v; want one on PASS sized on the full forecast", orders, err)
+	}
+
+	h.cycle(t)
+	if s, f := len(screen.called()), len(h.fc.called()); s != 3 || f != 1 {
+		t.Errorf("after a second cycle: %d screens and %d full forecasts; cached screens were not reused", s, f)
+	}
+}
+
+func TestScreensCountAgainstTheForecastLimits(t *testing.T) {
+	cfg := testConfig(true)
+	cfg.MaxForecastsPerCycle = 1
+	h := newHarness(t, cfg, false)
+	screen := withScreener(h)
+	low, high := liquidMarket("LOWVOL"), liquidMarket("HIGHVOL")
+	low.volume24h, high.volume24h = "200.00", "90000.00"
+	h.kalshi.markets = []fakeMarket{low, high}
+	for _, ticker := range []string{"LOWVOL", "HIGHVOL"} {
+		screen.forecasts[ticker] = forecast(0.20)
+		h.fc.forecasts[ticker] = forecast(0.46)
+	}
+
+	for cycle, want := range []struct{ screens, full []string }{
+		{[]string{"HIGHVOL"}, nil},
+		// The cached screen passes, so the cycle's one call is the full forecast.
+		{[]string{"HIGHVOL"}, []string{"HIGHVOL"}},
+		{[]string{"HIGHVOL", "LOWVOL"}, []string{"HIGHVOL"}},
+	} {
+		h.cycle(t)
+		if s, f := screen.called(), h.fc.called(); !slices.Equal(s, want.screens) || !slices.Equal(f, want.full) {
+			t.Fatalf("cycle %d: screens = %v, full forecasts = %v; want %v and %v", cycle+1, s, f, want.screens, want.full)
+		}
+	}
+}
+
+func farOffMarket(t *testing.T) *harness {
+	t.Helper()
+	cfg := testConfig(true)
+	cfg.ReevalShare = 0.25
+	cfg.ReviewMaxInterval = 7 * 24 * time.Hour
+	h := newHarness(t, cfg, false)
+	m := liquidMarket("M")
+	m.expires = testNow.Add(20 * 24 * time.Hour)
+	h.kalshi.markets = []fakeMarket{m}
+	return h
+}
+
+func TestForecastOfAFarOffMarketStandsLonger(t *testing.T) {
+	h := farOffMarket(t)
+	h.fc.forecasts["M"] = forecast(0.46)
+
+	h.cycle(t)
+	*h.clock = testNow.Add(4 * 24 * time.Hour)
+	h.cycle(t)
+	if n := len(h.fc.called()); n != 1 {
+		t.Fatalf("forecast of a market 20 days out was refreshed after 4 days (%d calls)", n)
+	}
+	// A quarter of the 20 days left when the forecast was made is 5 days.
+	*h.clock = testNow.Add(5*24*time.Hour + time.Hour)
+	h.cycle(t)
+	if n := len(h.fc.called()); n != 2 {
+		t.Errorf("forecast was not refreshed after a quarter of the time to expiry (%d calls)", n)
+	}
+}
+
+func TestOldForecastIsRefreshedBeforeItIsTradedOn(t *testing.T) {
+	h := farOffMarket(t)
+	// 60% for NO against a 0.56 ask is under the minimum edge after the fee.
+	h.fc.forecasts["M"] = forecast(0.40)
+	h.cycle(t)
+
+	// Seven hours on NO is offered at 0.53, which the old forecast would buy.
+	*h.clock = testNow.Add(7 * time.Hour)
+	h.kalshi.markets[0].yesBid, h.kalshi.markets[0].yesAsk = "0.4700", "0.5100"
+	h.fc.forecasts["M"] = forecast(0.48)
+	h.cycle(t)
+
+	if n := len(h.fc.called()); n != 2 {
+		t.Fatalf("forecaster calls = %d, want a fresh forecast before trading", n)
+	}
+	orders, err := h.store.OrdersSince(context.Background(), testNow.Add(-time.Hour), true)
+	if err != nil || len(orders) != 0 {
+		t.Errorf("orders = %+v, err = %v; the fresh forecast shows no edge", orders, err)
+	}
+}

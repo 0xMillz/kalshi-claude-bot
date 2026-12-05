@@ -303,7 +303,7 @@ func Render(w io.Writer, r Report) error {
 		r.FirstForecast.Format(time.DateOnly), r.LastForecast.Format(time.DateOnly))
 	p("- **Markets resolved so far:** %d of %d\n", r.Markets.N, r.TotalMarkets)
 	if r.ModelCostUSD >= 0 {
-		p("- **Model cost of all forecasts:** $%.2f\n", r.ModelCostUSD)
+		p("- **Model cost so far:** $%.2f\n", r.ModelCostUSD)
 	}
 	p("\n")
 
@@ -406,6 +406,19 @@ func Render(w io.Writer, r Report) error {
 		}
 		row("Live", r.Live)
 		row("Paper (dry run)", r.Paper)
+		if r.ModelCostUSD >= 0 {
+			p("\n")
+			net := func(name string, t Trading) {
+				if t.Positions == 0 {
+					return
+				}
+				p("- **%s profit less model cost:** %s\n", name, signedUSD(t.PnLUSD-r.ModelCostUSD))
+			}
+			net("Live", r.Live)
+			net("Paper", r.Paper)
+			p("\nThe $%.2f model cost is for every model call so far, including those on markets still open, while profit counts resolved markets only. The whole cost is set against each line above. Positions still open and sales on unresolved markets are not in either figure.\n",
+				r.ModelCostUSD)
+		}
 	}
 	_, err := io.WriteString(w, b.String())
 	return err

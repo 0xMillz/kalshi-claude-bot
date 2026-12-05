@@ -24,8 +24,9 @@ Every `POLL_INTERVAL_SECONDS` the bot runs one cycle:
    the price reflects readings from the day itself (rainfall so far, the morning's gas price, the
    current bitcoin price) that a web search lags. Daily markets that open less than 24 hours
    before they close are never traded at that setting.
-4. **Forecast**. Reuse the cached forecast if it is still fresh; otherwise ask the model, within
-   the per-cycle, per-event and per-day budgets. The model never sees the price.
+4. **Forecast**. Reuse the cached forecast if it is still fresh; otherwise ask the model (a
+   cheaper screening model first, if one is set), within the per-cycle, per-event and per-day
+   budgets. The model never sees the price.
 5. **Decide**. Blend the forecast with the market's mid price, by a weight fitted from how the
    bot's past forecasts scored against prices. Compute the fee-adjusted edge of that blend on YES
    and on NO, take the better side, and size it. This runs first against the listing quote, then
@@ -260,7 +261,8 @@ traded resolved, stores the results, and prints a Markdown report:
 - **By category.**
 - **Weight given to the forecast.** The weight each category's orders are sized on, and the weight
   that would have scored best.
-- **Trading.** Profit on resolved markets, live and paper separately, after fees.
+- **Trading.** Profit on resolved markets, live and paper separately, after fees, and the same
+  figure less everything spent on the model so far.
 
 Each market counts once, on its first forecast. A running bot also records outcomes hourly, so
 results are kept even after Kalshi archives a market. With fewer than 100 resolved markets the
@@ -365,13 +367,20 @@ odds sites, and the prompt tells the model to disregard any odds it does come ac
 block list is best-effort: it cannot guarantee the model never reads a number that tracks the
 market.
 
-**Caching.** Every evaluation is stored. A forecast is reused until the first of:
+**Caching.** Every evaluation is stored. A forecast of a market the bot does not hold is reused
+until the first of:
 
-- `REEVAL_INTERVAL_HOURS` has passed;
-- a quarter of the time that remained until expiry when it was made has passed (minimum 15 minutes),
-  so forecasts refresh faster as a market approaches resolution;
+- its lifetime has passed. That is `REEVAL_INTERVAL_HOURS`, or `REEVAL_INTERVAL_SHARE` (a quarter)
+  of the time that remained until expiry when it was made if that is longer, up to
+  `REVIEW_MAX_INTERVAL_DAYS`. A market three weeks from settling is re-forecast about every five
+  days, not four times a day; one two days out, every twelve hours. `REEVAL_INTERVAL_SHARE=0`
+  uses `REEVAL_INTERVAL_HOURS` for every market;
+- a quarter of the time that remained until expiry has passed (minimum 15 minutes), so forecasts
+  refresh faster as a market approaches resolution;
 - the YES mid has moved more than `STALE_PRICE_MOVE_CENTS` since it was made, which suggests the
-  market has learned something the forecast has not.
+  market has learned something the forecast has not;
+- it is older than `REEVAL_INTERVAL_HOURS` and the price has drifted to where it would now produce
+  an order. The bot does not trade on a forecast older than that; it gets a fresh one first.
 
 Failures specific to a market (a refusal, invalid output) are cached for an hour. API outages and
 bad credentials are not held against the market: an outage stops forecasting for the rest of the
@@ -384,6 +393,33 @@ priced from the token and search counts the API reports, at the list price for a
 (override with `AI_INPUT_USD_PER_MTOK` and `AI_OUTPUT_USD_PER_MTOK`, which other providers require), and logged as
 `cost_usd`. With web search on, a forecast on Claude Sonnet 5.5 costs roughly $0.10 to $0.15,
 almost all of it input tokens from search results.
+
+### Spending less per trade
+
+Most forecasts end in no trade, because most forecasts land near the price. Three things keep
+that from being paid for at full price:
+
+- **No forecast where none could trade.** With a low `FORECAST_WEIGHT`, a market can be priced so
+  that not even a 1% or 99% forecast would leave `MIN_EDGE` after blending, even before fees.
+  Those are skipped before any model call and counted as `no_edge_possible` in the cycle log.
+  This only bites at weights below roughly 0.15.
+- **Far-off markets are re-forecast less often**, as described under "Caching".
+- **A cheaper model can screen first.** Set `SCREEN_MODEL` (for example `claude-haiku-5-5` beside
+  a Sonnet `AI_MODEL`) and each new market is forecast by that model first, with
+  `SCREEN_MAX_SEARCHES` searches (1). The main model is asked only when the screen's forecast,
+  blended with the price in the usual way, leaves at least `SCREEN_EDGE_SHARE` (half) of
+  `MIN_EDGE`. Orders are sized on the main model's forecast only, and reviews of held positions
+  always use the main model.
+
+Screening is off by default. It uses the same provider and key as the main model. A screen is
+stored and cached like a forecast, counts as one call against `MAX_FORECASTS_PER_CYCLE`,
+`MAX_FORECASTS_PER_EVENT` and `MAX_FORECASTS_PER_DAY`, and is priced at the screening model's
+list price (`SCREEN_INPUT_USD_PER_MTOK` and `SCREEN_OUTPUT_USD_PER_MTOK` override it). It does
+not enter the forecast scores or the fitted weight. The cost of screening is the trades it
+prevents: a market the cheaper model wrongly puts near the price is never shown to the main
+model. The cycle log reports `screens` and `screened_out`.
+
+### Monthly budget
 
 Set `MONTHLY_BUDGET_USD` to pace that spend across the UTC calendar month:
 
@@ -403,7 +439,7 @@ counted, and neither is a call that fails before the API reports usage. Treat th
 Console as the source of truth and keep a spend limit there as the backstop.
 
 ```bash
-sqlite3 kalshi-bot.db "select date(evaluated_at,'unixepoch') day, count(*) forecasts, sum(input_tokens) input, sum(output_tokens) output, sum(web_searches) searches from forecasts where model != '' group by day order by day desc limit 14"
+sqlite3 kalshi-bot.db "select date(evaluated_at,'unixepoch') day, model, stage, count(*) calls, sum(input_tokens) input, sum(output_tokens) output, sum(web_searches) searches from forecasts where model != '' group by day, model, stage order by day desc limit 28"
 ```
 
 ## Safety controls
@@ -459,7 +495,10 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `MAX_BET_PCT` | `0.02` | Per-position cap, share of bankroll |
 | `MAX_DAILY_LOSS_USD` | `10` | Circuit breaker threshold |
 | `POLL_INTERVAL_SECONDS` | `300` | Time between cycles |
-| `REEVAL_INTERVAL_HOURS` | `6` | Forecast cache lifetime |
+| `REEVAL_INTERVAL_HOURS` | `6` | Shortest forecast cache lifetime, and the oldest forecast an order may be placed on |
+| `REEVAL_INTERVAL_SHARE` | `0.25` | A forecast of an unheld market also stands for this share of the time left to expiry. `0` disables |
+| `SCREEN_MODEL` | empty | Cheaper model that forecasts each new market first; the main model runs only where it shows an edge. See "Model spend and budget" |
+| `SCREEN_EDGE_SHARE` | `0.5` | Share of `MIN_EDGE` a screen must show for the main model to be asked |
 | `SERIES_TICKERS` | empty | Restrict the scan to these series |
 | `EXCLUDE_CATEGORIES` | empty | Kalshi categories never forecast or traded, e.g. `Sports`. The newest markets are almost all sports, so raise `MAX_MARKETS_PER_SCAN` (e.g. `200000`) when excluding them |
 | `AUTO_TRANSFER` | `false` | Move cash between Kalshi exchange shards to fund an order. Needs the Transfers scope on the API key; see "Going live" |

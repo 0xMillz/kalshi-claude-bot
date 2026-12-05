@@ -111,6 +111,16 @@ func (q Quote) Spread() float64 { return q.YesAsk + q.NoAsk - 1 }
 // YesMid is the midpoint of the YES bid and ask.
 func (q Quote) YesMid() float64 { return (q.YesAsk + 1 - q.NoAsk) / 2 }
 
+// BestEdge is the larger of the two sides' net edges for a probability of
+// YES, before sizing and fee rounding. It is negative infinity without a
+// two-sided quote.
+func BestEdge(probability float64, q Quote, feeRate float64) float64 {
+	if q.YesAsk <= 0 || q.YesAsk >= 1 || q.NoAsk <= 0 || q.NoAsk >= 1 {
+		return math.Inf(-1)
+	}
+	return math.Max(NetEdge(probability, q.YesAsk, feeRate), NetEdge(1-probability, q.NoAsk, feeRate))
+}
+
 type Input struct {
 	// Probability is the probability that the market resolves YES that the
 	// order is sized on: the forecast, or its blend with the market price.

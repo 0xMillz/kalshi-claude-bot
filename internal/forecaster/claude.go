@@ -95,7 +95,14 @@ func (c *Claude) tools() []anthropic.ToolUnionParam {
 		InputSchema: anthropic.ToolInputSchemaParam{Properties: forecastProperties, Required: forecastRequired},
 	}
 	tools := []anthropic.ToolUnionParam{{OfTool: &submit}}
-	if c.webSearch {
+	switch {
+	case !c.webSearch:
+	case basicSearchOnly(c.model):
+		tools = append(tools, anthropic.ToolUnionParam{OfWebSearchTool20250305: &anthropic.WebSearchTool20250305Param{
+			MaxUses:        anthropic.Int(int64(c.maxSearches)),
+			BlockedDomains: marketOddsDomains,
+		}})
+	default:
 		tools = append(tools, anthropic.ToolUnionParam{OfWebSearchTool20260209: &anthropic.WebSearchTool20260209Param{
 			MaxUses:        anthropic.Int(int64(c.maxSearches)),
 			BlockedDomains: marketOddsDomains,
@@ -107,6 +114,13 @@ func (c *Claude) tools() []anthropic.ToolUnionParam {
 		}})
 	}
 	return tools
+}
+
+// basicSearchOnly reports whether a model should get the older web search
+// tool. The newer one filters results with code the model writes, and
+// Anthropic lists it for the Opus, Sonnet and Fable tiers only.
+func basicSearchOnly(model string) bool {
+	return strings.Contains(model, "haiku")
 }
 
 func (c *Claude) Forecast(ctx context.Context, market MarketContext) (Forecast, error) {

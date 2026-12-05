@@ -70,9 +70,12 @@ func run() error {
 	}
 	defer st.Close()
 
-	fc := newForecaster(cfg)
-
-	b := bot.New(cfg, client, fc, st, logger)
+	b := bot.New(cfg, client, newForecaster(cfg, cfg.Model, cfg.Effort, cfg.WebSearch, cfg.MaxSearches), st, logger)
+	if cfg.ScreenModel != "" {
+		// AI_EFFORT is chosen for the main model and may not be a level the
+		// screening model accepts, so the screen runs at its default.
+		b.SetScreener(newForecaster(cfg, cfg.ScreenModel, "", cfg.ScreenWebSearch, cfg.ScreenMaxSearches))
+	}
 	if *reportOnly {
 		return b.Report(ctx, os.Stdout)
 	}
@@ -95,22 +98,22 @@ func run() error {
 	return err
 }
 
-func newForecaster(cfg config.Config) forecaster.Forecaster {
+func newForecaster(cfg config.Config, model, effort string, webSearch bool, maxSearches int) forecaster.Forecaster {
 	if cfg.Provider == config.ProviderOpenAI {
 		return forecaster.NewOpenAI(forecaster.OpenAIConfig{
 			APIKey:  cfg.APIKey,
-			Model:   cfg.Model,
+			Model:   model,
 			BaseURL: cfg.BaseURL,
-			Effort:  cfg.Effort,
+			Effort:  effort,
 		})
 	}
 	return forecaster.NewClaude(forecaster.ClaudeConfig{
 		APIKey:      cfg.APIKey,
-		Model:       cfg.Model,
+		Model:       model,
 		BaseURL:     cfg.BaseURL,
-		Effort:      cfg.Effort,
-		WebSearch:   cfg.WebSearch,
-		MaxSearches: cfg.MaxSearches,
+		Effort:      effort,
+		WebSearch:   webSearch,
+		MaxSearches: maxSearches,
 	})
 }
 
@@ -129,6 +132,9 @@ func logStartup(logger *slog.Logger, cfg config.Config, client *kalshi.Client) {
 		attrs = append(attrs, "forecast_weight", "auto")
 	} else {
 		attrs = append(attrs, "forecast_weight", cfg.ForecastWeight)
+	}
+	if cfg.ScreenModel != "" {
+		attrs = append(attrs, "screen_model", cfg.ScreenModel)
 	}
 	if cfg.MonthlyBudgetUSD > 0 {
 		attrs = append(attrs, "monthly_budget_usd", cfg.MonthlyBudgetUSD)

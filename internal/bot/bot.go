@@ -49,10 +49,13 @@ type Bot struct {
 	cfg        config.Config
 	client     *kalshi.Client
 	forecaster forecaster.Forecaster
-	store      *store.Store
-	params     strategy.Params
-	log        *slog.Logger
-	now        func() time.Time
+	// screener, when set, is a cheaper forecaster that decides which
+	// markets get a forecast from the main one.
+	screener forecaster.Forecaster
+	store    *store.Store
+	params   strategy.Params
+	log      *slog.Logger
+	now      func() time.Time
 	// transferPoll is how often a shard balance is re-read while a transfer
 	// is in flight. Kalshi allows one balance read per second.
 	transferPoll time.Duration
@@ -97,6 +100,10 @@ func New(cfg config.Config, client *kalshi.Client, fc forecaster.Forecaster, st 
 		eventOf:      make(map[string]string),
 	}
 }
+
+// SetScreener makes fc the first pass over each new market: the main
+// forecaster then runs only on markets where fc's forecast shows an edge.
+func (b *Bot) SetScreener(fc forecaster.Forecaster) { b.screener = fc }
 
 // SetClock replaces the bot's time source, for tests.
 func (b *Bot) SetClock(now func() time.Time) { b.now = now }
@@ -218,6 +225,12 @@ type cycleStats struct {
 	scanned, candidates, cacheHits, forecasts, forecastErrors, orders int
 	// deferred counts candidates left unforecast because of budget pacing.
 	deferred int
+	// noEdgePossible counts candidates skipped because no forecast, however
+	// extreme, would leave an edge at the weight forecasts are given.
+	noEdgePossible int
+	// screens counts screening forecasts made, and screenedOut the
+	// candidates a screen, new or cached, kept from a full forecast.
+	screens, screenedOut int
 	// excluded counts candidates in a category listed in EXCLUDE_CATEGORIES.
 	excluded int
 	// relatedCapped counts candidates whose group is at MAX_RELATED_EXPOSURE_PCT.
@@ -347,26 +360,35 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 		if fresh {
 			stats.cacheHits++
 		} else {
-			if forecastsLeft <= 0 || perEvent[m.EventTicker] >= b.cfg.MaxForecastsPerEvent {
+			weight := b.forecastWeight(ctx, m, now)
+			if !b.edgePossible(m, weight) {
+				stats.noEdgePossible++
 				continue
 			}
-			if pace != nil && pace.Blocked() != "" {
-				stats.deferred++
-				continue
+			// A screen and a full forecast each count as one model call
+			// against the per-cycle, per-event and per-day limits.
+			canCall := func() bool {
+				if forecastsLeft <= 0 || perEvent[m.EventTicker] >= b.cfg.MaxForecastsPerEvent {
+					return false
+				}
+				if pace != nil && pace.Blocked() != "" {
+					stats.deferred++
+					return false
+				}
+				return true
 			}
-			var called bool
-			rec, called, err = b.evaluate(ctx, m, now)
-			if called {
+			spent := func(r store.ForecastRecord) {
 				forecastsLeft--
 				perEvent[m.EventTicker]++
-				stats.forecasts++
-				cost := b.cfg.Pricing.Cost(rec.InputTokens, rec.OutputTokens, rec.WebSearches)
+				cost := b.pricing(r.Model, r.Stage).Cost(r.InputTokens, r.OutputTokens, r.WebSearches)
 				stats.costUSD += cost
 				if pace != nil {
 					pace.Spend(cost)
 				}
 			}
-			if err != nil {
+			// failed reports whether err ends the cycle, having logged it
+			// and counted it otherwise.
+			failed := func(what string, err error) error {
 				switch {
 				case ctx.Err() != nil:
 					return ctx.Err()
@@ -378,7 +400,51 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 					forecastsLeft = 0
 				}
 				stats.forecastErrors++
-				b.log.Warn("forecast failed", "ticker", m.Ticker, "error", err)
+				b.log.Warn(what+" failed", "ticker", m.Ticker, "error", err)
+				return nil
+			}
+
+			if b.screener != nil {
+				screen, cached, err := b.cachedScreen(ctx, m, now)
+				if err != nil {
+					return err
+				}
+				if !cached {
+					if !canCall() {
+						continue
+					}
+					var called bool
+					screen, called, err = b.forecast(ctx, m, now, b.screener, store.StageScreen)
+					if called {
+						stats.screens++
+						spent(screen)
+					}
+					if err != nil {
+						if err := failed("screening forecast", err); err != nil {
+							return err
+						}
+						continue
+					}
+				}
+				if !b.passesScreen(m, screen, weight) {
+					stats.screenedOut++
+					continue
+				}
+			}
+
+			if !canCall() {
+				continue
+			}
+			var called bool
+			rec, called, err = b.evaluate(ctx, m, now)
+			if called {
+				stats.forecasts++
+				spent(rec)
+			}
+			if err != nil {
+				if err := failed("forecast", err); err != nil {
+					return err
+				}
 				continue
 			}
 		}
@@ -394,6 +460,12 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 		"markets_scanned", stats.scanned, "candidates", stats.candidates,
 		"cached_forecasts", stats.cacheHits, "new_forecasts", stats.forecasts,
 		"forecast_errors", stats.forecastErrors, "orders", stats.orders,
+	}
+	if b.screener != nil {
+		attrs = append(attrs, "screens", stats.screens, "screened_out", stats.screenedOut)
+	}
+	if stats.noEdgePossible > 0 {
+		attrs = append(attrs, "no_edge_possible", stats.noEdgePossible)
 	}
 	if len(b.cfg.ExcludeCategories) > 0 {
 		attrs = append(attrs, "excluded_by_category", stats.excluded)
@@ -469,17 +541,26 @@ func (b *Bot) spendSince(ctx context.Context, t time.Time) (usd float64, calls i
 		return 0, 0, err
 	}
 	for _, u := range usage {
-		// History recorded under another model keeps that model's price.
-		price := b.cfg.Pricing
-		if u.Model != b.cfg.Model {
-			if in, out, ok := budget.ListPrice(u.Model); ok {
-				price.InputPerMTok, price.OutputPerMTok = in, out
-			}
-		}
-		usd += price.Cost(u.InputTokens, u.OutputTokens, u.WebSearches)
+		usd += b.pricing(u.Model, u.Stage).Cost(u.InputTokens, u.OutputTokens, u.WebSearches)
 		calls += u.Calls
 	}
 	return usd, calls, nil
+}
+
+// pricing is what a call to model cost. History recorded under a model that
+// is no longer configured keeps that model's list price where it has one.
+func (b *Bot) pricing(model, stage string) budget.Pricing {
+	switch {
+	case stage == store.StageScreen && model == b.cfg.ScreenModel:
+		return b.cfg.ScreenPricing
+	case model == b.cfg.Model:
+		return b.cfg.Pricing
+	}
+	price := b.cfg.Pricing
+	if in, out, ok := budget.ListPrice(model); ok {
+		price.InputPerMTok, price.OutputPerMTok = in, out
+	}
+	return price
 }
 
 func (b *Bot) logPace(pace budget.Pace, deferred int) {
@@ -722,31 +803,92 @@ func (b *Bot) forecastBudget(ctx context.Context, now time.Time) (int, error) {
 }
 
 // cachedForecast returns the latest stored evaluation and whether it can
-// still be used. A forecast expires after the re-evaluation interval, sooner
-// when the market is near expiry, and immediately if the price has moved
-// enough to suggest the market has learned something the forecast has not.
+// still be used. Beyond the rules in stillFresh, a forecast older than the
+// re-evaluation interval is not traded on: if it would now produce an order
+// it is refreshed first.
 func (b *Bot) cachedForecast(ctx context.Context, m kalshi.Market, now time.Time) (store.ForecastRecord, bool, error) {
 	rec, found, err := b.store.LatestForecast(ctx, m.Ticker)
 	if err != nil || !found {
 		return rec, false, err
 	}
+	if !b.stillFresh(rec, m, now) {
+		return rec, false, nil
+	}
+	if rec.Error == "" && now.Sub(rec.EvaluatedAt) >= b.cfg.ReevalInterval {
+		blended := strategy.Blend(rec.Probability, yesMid(m), b.forecastWeight(ctx, m, now))
+		if strategy.BestEdge(blended, listingQuote(m), rec.FeeRate) >= b.cfg.MinEdge {
+			b.log.Debug("old forecast would now trade; re-evaluating first", "ticker", m.Ticker,
+				"forecast_age", now.Sub(rec.EvaluatedAt).Round(time.Minute))
+			return rec, false, nil
+		}
+	}
+	return rec, true, nil
+}
+
+// cachedScreen returns the latest screening forecast and whether it can
+// still be used.
+func (b *Bot) cachedScreen(ctx context.Context, m kalshi.Market, now time.Time) (store.ForecastRecord, bool, error) {
+	rec, found, err := b.store.LatestScreen(ctx, m.Ticker)
+	if err != nil || !found {
+		return rec, false, err
+	}
+	return rec, b.stillFresh(rec, m, now), nil
+}
+
+// stillFresh reports whether a stored evaluation of a market the bot does
+// not hold can stand. It expires after the re-evaluation interval, or after
+// a share of the time left to expiry when that is longer, since little
+// changes from one day to the next in a market weeks from settling. It
+// expires sooner near expiry, and at once if the price has moved enough to
+// suggest the market has learned something the forecast has not.
+func (b *Bot) stillFresh(rec store.ForecastRecord, m kalshi.Market, now time.Time) bool {
 	age := now.Sub(rec.EvaluatedAt)
 	if rec.Error != "" {
-		return rec, age < min(failedForecastTTL, b.cfg.ReevalInterval), nil
+		return age < min(failedForecastTTL, b.cfg.ReevalInterval)
 	}
+	left := expiry(m).Sub(rec.EvaluatedAt)
 	ttl := b.cfg.ReevalInterval
-	if nearExpiry := expiry(m).Sub(rec.EvaluatedAt) / 4; nearExpiry < ttl {
+	if long := time.Duration(float64(left) * b.cfg.ReevalShare); long > ttl {
+		ttl = min(long, max(b.cfg.ReviewMaxInterval, ttl))
+	}
+	if nearExpiry := left / 4; nearExpiry < ttl {
 		ttl = max(nearExpiry, minForecastTTL)
 	}
 	if age >= ttl {
-		return rec, false, nil
+		return false
 	}
 	if b.cfg.StalePriceMove > 0 && math.Abs(yesMid(m)-rec.YesMid) > b.cfg.StalePriceMove {
 		b.log.Debug("price moved since forecast; re-evaluating", "ticker", m.Ticker,
 			"mid_then", rec.YesMid, "mid_now", yesMid(m))
-		return rec, false, nil
+		return false
 	}
-	return rec, true, nil
+	return true
+}
+
+// edgePossible reports whether any forecast at all could leave the minimum
+// edge on this market at the weight forecasts are given. When the weight is
+// low and the price is not near an extreme, none can, and a forecast would
+// be paid for with no trade able to follow. Fees are left out because the
+// series' rate is not known yet, so a market is only skipped when it would
+// fail even with no fee.
+func (b *Bot) edgePossible(m kalshi.Market, weight float64) bool {
+	q := listingQuote(m)
+	best := math.Inf(-1)
+	for _, p := range []float64{forecaster.MinProbability, forecaster.MaxProbability} {
+		best = math.Max(best, strategy.BestEdge(strategy.Blend(p, q.YesMid(), weight), q, 0))
+	}
+	return best >= b.cfg.MinEdge
+}
+
+// passesScreen reports whether a screening forecast shows enough of an edge
+// for the market to be worth a full forecast.
+func (b *Bot) passesScreen(m kalshi.Market, screen store.ForecastRecord, weight float64) bool {
+	if screen.Error != "" {
+		return false
+	}
+	q := listingQuote(m)
+	blended := strategy.Blend(screen.Probability, q.YesMid(), weight)
+	return strategy.BestEdge(blended, q, screen.FeeRate) >= b.cfg.MinEdge*b.cfg.ScreenEdgeShare
 }
 
 type marketMeta struct {
@@ -974,11 +1116,21 @@ func marketContext(m kalshi.Market, meta marketMeta) forecaster.MarketContext {
 // including failures. called reports whether the model was actually invoked,
 // which is what the forecast budget counts.
 func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec store.ForecastRecord, called bool, err error) {
+	return b.forecast(ctx, m, now, b.forecaster, "")
+}
+
+// forecast asks fc about a market and stores the result under stage.
+func (b *Bot) forecast(ctx context.Context, m kalshi.Market, now time.Time, fcr forecaster.Forecaster, stage string) (rec store.ForecastRecord, called bool, err error) {
 	meta, err := b.metadata(ctx, m, now)
 	if err != nil {
 		return rec, false, err
 	}
+	model, what := b.cfg.Model, "forecast"
+	if stage == store.StageScreen {
+		model, what = b.cfg.ScreenModel, "screening forecast"
+	}
 	rec = store.ForecastRecord{
+		Stage:       stage,
 		Ticker:      m.Ticker,
 		EventTicker: m.EventTicker,
 		FeeRate:     meta.feeRate,
@@ -991,7 +1143,7 @@ func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec
 		return rec, false, b.store.SaveForecast(ctx, rec)
 	}
 
-	fc, ferr := b.forecaster.Forecast(ctx, marketContext(m, meta))
+	fc, ferr := fcr.Forecast(ctx, marketContext(m, meta))
 	// Failed forecasts report the usage they were billed for.
 	rec.InputTokens, rec.OutputTokens, rec.WebSearches = fc.InputTokens, fc.OutputTokens, fc.WebSearches
 	if ferr != nil {
@@ -1003,7 +1155,7 @@ func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec
 		if errors.Is(ferr, forecaster.ErrMisconfigured) || errors.Is(ferr, forecaster.ErrUnavailable) {
 			return rec, true, ferr
 		}
-		rec.Model = b.cfg.Model
+		rec.Model = model
 		rec.Error = ferr.Error()
 		if err := b.store.SaveForecast(ctx, rec); err != nil {
 			return rec, true, err
@@ -1025,12 +1177,12 @@ func (b *Bot) evaluate(ctx context.Context, m kalshi.Market, now time.Time) (rec
 		"input_tokens", rec.InputTokens, "output_tokens", rec.OutputTokens, "web_searches", rec.WebSearches,
 	}
 	if b.cfg.Pricing.Known() {
-		attrs = append(attrs, "cost_usd", round4(b.cfg.Pricing.Cost(rec.InputTokens, rec.OutputTokens, rec.WebSearches)))
+		attrs = append(attrs, "cost_usd", round4(b.pricing(rec.Model, stage).Cost(rec.InputTokens, rec.OutputTokens, rec.WebSearches)))
 	}
 	if len(fc.ToolErrors) > 0 {
 		attrs = append(attrs, "tool_errors", strings.Join(fc.ToolErrors, "; "))
 	}
-	b.log.Info("forecast", attrs...)
+	b.log.Info(what, attrs...)
 	return rec, true, nil
 }
 

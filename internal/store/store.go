@@ -123,21 +123,32 @@ func Open(ctx context.Context, path string) (*Store, error) {
 
 // migrate adds columns introduced after a database was first created.
 func migrate(ctx context.Context, db *sql.DB) error {
-	var n int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('orders') WHERE name = 'action'`).Scan(&n); err != nil {
-		return err
-	}
-	if n == 0 {
-		if _, err := db.ExecContext(ctx, `ALTER TABLE orders ADD COLUMN action TEXT NOT NULL DEFAULT 'buy'`); err != nil {
+	for _, c := range []struct{ table, column, definition string }{
+		{"orders", "action", "TEXT NOT NULL DEFAULT 'buy'"},
+		{"forecasts", "stage", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.column).Scan(&n); err != nil {
 			return err
+		}
+		if n == 0 {
+			if _, err := db.ExecContext(ctx, `ALTER TABLE `+c.table+` ADD COLUMN `+c.column+` `+c.definition); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
+// StageScreen marks a forecast made by the cheaper screening model to decide
+// whether a market is worth a full forecast. Full forecasts have no stage.
+const StageScreen = "screen"
+
 func (s *Store) Close() error { return s.db.Close() }
 
 type ForecastRecord struct {
+	// Stage is empty for a full forecast or StageScreen.
+	Stage          string
 	Ticker         string
 	EventTicker    string
 	Model          string
@@ -161,10 +172,10 @@ type ForecastRecord struct {
 
 func (s *Store) SaveForecast(ctx context.Context, r ForecastRecord) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO forecasts (ticker, event_ticker, model, probability, settlement_risk, confidence,
+		INSERT INTO forecasts (stage, ticker, event_ticker, model, probability, settlement_risk, confidence,
 			reasoning, error, fee_rate, yes_mid, input_tokens, output_tokens, web_searches, evaluated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.Ticker, r.EventTicker, r.Model, r.Probability, r.SettlementRisk, r.Confidence,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.Stage, r.Ticker, r.EventTicker, r.Model, r.Probability, r.SettlementRisk, r.Confidence,
 		r.Reasoning, r.Error, r.FeeRate, r.YesMid, r.InputTokens, r.OutputTokens, r.WebSearches, r.EvaluatedAt.Unix())
 	if err != nil {
 		return fmt.Errorf("store: save forecast: %w", err)
@@ -172,17 +183,26 @@ func (s *Store) SaveForecast(ctx context.Context, r ForecastRecord) error {
 	return nil
 }
 
-// LatestForecast returns the most recent evaluation of ticker, if any.
+// LatestForecast returns the most recent full evaluation of ticker, if any.
 func (s *Store) LatestForecast(ctx context.Context, ticker string) (ForecastRecord, bool, error) {
+	return s.latest(ctx, ticker, "")
+}
+
+// LatestScreen returns the most recent screening forecast of ticker, if any.
+func (s *Store) LatestScreen(ctx context.Context, ticker string) (ForecastRecord, bool, error) {
+	return s.latest(ctx, ticker, StageScreen)
+}
+
+func (s *Store) latest(ctx context.Context, ticker, stage string) (ForecastRecord, bool, error) {
 	var (
 		r  ForecastRecord
 		at int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT ticker, event_ticker, model, probability, settlement_risk, confidence, reasoning, error,
+		SELECT stage, ticker, event_ticker, model, probability, settlement_risk, confidence, reasoning, error,
 			fee_rate, yes_mid, input_tokens, output_tokens, web_searches, evaluated_at
-		FROM forecasts WHERE ticker = ? ORDER BY evaluated_at DESC, id DESC LIMIT 1`, ticker).
-		Scan(&r.Ticker, &r.EventTicker, &r.Model, &r.Probability, &r.SettlementRisk, &r.Confidence, &r.Reasoning,
+		FROM forecasts WHERE ticker = ? AND stage = ? ORDER BY evaluated_at DESC, id DESC LIMIT 1`, ticker, stage).
+		Scan(&r.Stage, &r.Ticker, &r.EventTicker, &r.Model, &r.Probability, &r.SettlementRisk, &r.Confidence, &r.Reasoning,
 			&r.Error, &r.FeeRate, &r.YesMid, &r.InputTokens, &r.OutputTokens, &r.WebSearches, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ForecastRecord{}, false, nil
@@ -195,7 +215,7 @@ func (s *Store) LatestForecast(ctx context.Context, ticker string) (ForecastReco
 }
 
 // CountModelCallsSince counts evaluations that reached the model, successful
-// or not, since t. It backs the daily forecast budget.
+// or not and screens included, since t. It backs the daily forecast budget.
 func (s *Store) CountModelCallsSince(ctx context.Context, t time.Time) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx,
@@ -208,7 +228,10 @@ func (s *Store) CountModelCallsSince(ctx context.Context, t time.Time) (int, err
 
 // Usage is what the model consumed across a set of forecasts.
 type Usage struct {
-	Model        string
+	Model string
+	// Stage separates a model's screening calls from its full forecasts,
+	// which can be priced differently.
+	Stage        string
 	Calls        int
 	InputTokens  int64
 	OutputTokens int64
@@ -218,9 +241,9 @@ type Usage struct {
 // UsageSince totals model usage per model from t onward.
 func (s *Store) UsageSince(ctx context.Context, t time.Time) ([]Usage, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT model, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+		SELECT model, stage, COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
 		       COALESCE(SUM(web_searches), 0)
-		FROM forecasts WHERE evaluated_at >= ? AND model != '' GROUP BY model ORDER BY model`, t.Unix())
+		FROM forecasts WHERE evaluated_at >= ? AND model != '' GROUP BY model, stage ORDER BY model, stage`, t.Unix())
 	if err != nil {
 		return nil, fmt.Errorf("store: model usage: %w", err)
 	}
@@ -228,7 +251,7 @@ func (s *Store) UsageSince(ctx context.Context, t time.Time) ([]Usage, error) {
 	var out []Usage
 	for rows.Next() {
 		var u Usage
-		if err := rows.Scan(&u.Model, &u.Calls, &u.InputTokens, &u.OutputTokens, &u.WebSearches); err != nil {
+		if err := rows.Scan(&u.Model, &u.Stage, &u.Calls, &u.InputTokens, &u.OutputTokens, &u.WebSearches); err != nil {
 			return nil, fmt.Errorf("store: model usage: %w", err)
 		}
 		out = append(out, u)
@@ -410,7 +433,7 @@ type UnresolvedMarket struct {
 func (s *Store) UnresolvedMarkets(ctx context.Context) ([]UnresolvedMarket, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT ticker, MAX(event_ticker) FROM (
-			SELECT ticker, event_ticker FROM forecasts WHERE error = ''
+			SELECT ticker, event_ticker FROM forecasts WHERE error = '' AND stage = ''
 			UNION ALL
 			SELECT ticker, event_ticker FROM orders
 		)
@@ -445,7 +468,7 @@ func (s *Store) ResolvedForecasts(ctx context.Context) ([]ResolvedForecast, erro
 		SELECT f.ticker, f.event_ticker, f.model, f.probability, f.settlement_risk, f.confidence, f.yes_mid,
 			f.evaluated_at, o.result, o.title, o.category, o.settled_at
 		FROM forecasts f JOIN outcomes o ON o.ticker = f.ticker
-		WHERE f.error = '' ORDER BY f.evaluated_at, f.id`)
+		WHERE f.error = '' AND f.stage = '' ORDER BY f.evaluated_at, f.id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: resolved forecasts: %w", err)
 	}
@@ -518,7 +541,7 @@ func (s *Store) Totals(ctx context.Context) (Totals, error) {
 	var t Totals
 	var first, last sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT COUNT(*), COUNT(DISTINCT ticker), MIN(evaluated_at), MAX(evaluated_at) FROM forecasts WHERE error = ''`).
+		SELECT COUNT(*), COUNT(DISTINCT ticker), MIN(evaluated_at), MAX(evaluated_at) FROM forecasts WHERE error = '' AND stage = ''`).
 		Scan(&t.Forecasts, &t.ForecastMarkets, &first, &last)
 	if err != nil {
 		return t, fmt.Errorf("store: totals: %w", err)

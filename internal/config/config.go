@@ -32,6 +32,17 @@ type Config struct {
 	WebSearch   bool
 	MaxSearches int
 
+	// ScreenModel, when set, forecasts each new market first with this
+	// cheaper model; the full model runs only where the screen's forecast
+	// leaves at least ScreenEdgeShare of MinEdge.
+	ScreenModel       string
+	ScreenWebSearch   bool
+	ScreenMaxSearches int
+	ScreenEdgeShare   float64
+	// ScreenPricing is the main model's pricing when the screen model's
+	// own price is not known, which overstates what screens cost.
+	ScreenPricing budget.Pricing
+
 	// MonthlyBudgetUSD paces model spend across the calendar month; 0 turns
 	// pacing off.
 	MonthlyBudgetUSD float64
@@ -71,8 +82,12 @@ type Config struct {
 	// matched without regard to case.
 	ExcludeCategories []string
 
-	PollInterval         time.Duration
-	ReevalInterval       time.Duration
+	PollInterval   time.Duration
+	ReevalInterval time.Duration
+	// ReevalShare lets a forecast of a market the bot does not hold stand
+	// for this share of the time left to expiry when that is longer than
+	// ReevalInterval, up to ReviewMaxInterval. Zero keeps ReevalInterval.
+	ReevalShare          float64
 	StalePriceMove       float64
 	OrderCooldown        time.Duration
 	MaxForecastsPerCycle int
@@ -142,6 +157,15 @@ func Load() (Config, error) {
 		WebSearch:   r.boolean(either("AI_WEB_SEARCH", "CLAUDE_WEB_SEARCH"), true),
 		MaxSearches: r.integer(either("AI_MAX_SEARCHES", "CLAUDE_MAX_SEARCHES"), 3),
 
+		ScreenModel:       r.str("SCREEN_MODEL", ""),
+		ScreenWebSearch:   r.boolean("SCREEN_WEB_SEARCH", true),
+		ScreenMaxSearches: r.integer("SCREEN_MAX_SEARCHES", 1),
+		ScreenEdgeShare:   r.float("SCREEN_EDGE_SHARE", 0.5),
+		ScreenPricing: budget.Pricing{
+			InputPerMTok:  r.float("SCREEN_INPUT_USD_PER_MTOK", 0),
+			OutputPerMTok: r.float("SCREEN_OUTPUT_USD_PER_MTOK", 0),
+		},
+
 		MonthlyBudgetUSD: r.float("MONTHLY_BUDGET_USD", 0),
 		Pricing: budget.Pricing{
 			InputPerMTok:  r.float(either("AI_INPUT_USD_PER_MTOK", "CLAUDE_INPUT_USD_PER_MTOK"), 0),
@@ -172,6 +196,7 @@ func Load() (Config, error) {
 
 		PollInterval:         r.duration("POLL_INTERVAL_SECONDS", 300, time.Second),
 		ReevalInterval:       r.duration("REEVAL_INTERVAL_HOURS", 6, time.Hour),
+		ReevalShare:          r.float("REEVAL_INTERVAL_SHARE", 0.25),
 		StalePriceMove:       r.float("STALE_PRICE_MOVE_CENTS", 5) / 100,
 		OrderCooldown:        r.duration("ORDER_COOLDOWN_HOURS", 24, time.Hour),
 		MaxForecastsPerCycle: r.integer("MAX_FORECASTS_PER_CYCLE", 10),
@@ -203,6 +228,9 @@ func Load() (Config, error) {
 		if !c.Pricing.Known() {
 			c.Pricing.InputPerMTok, c.Pricing.OutputPerMTok, _ = budget.ListPrice(c.Model)
 		}
+		if !c.ScreenPricing.Known() {
+			c.ScreenPricing.InputPerMTok, c.ScreenPricing.OutputPerMTok, _ = budget.ListPrice(c.ScreenModel)
+		}
 	case ProviderOpenAI:
 		if c.BaseURL == "" {
 			c.BaseURL = forecaster.DefaultOpenAIBaseURL
@@ -210,6 +238,11 @@ func Load() (Config, error) {
 		// The chat completions API has no search tool that works across
 		// the services that implement it.
 		c.WebSearch = false
+		c.ScreenWebSearch = false
+	}
+	c.ScreenPricing.PerSearch = c.Pricing.PerSearch
+	if !c.ScreenPricing.Known() {
+		c.ScreenPricing = c.Pricing
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(r.str("LOG_LEVEL", "info"))); err != nil {
 		r.fail("LOG_LEVEL", "must be debug, info, warn, or error")
@@ -266,6 +299,11 @@ func (c Config) validate() []error {
 		"MAX_DAYS_TO_EXPIRY must be later than MIN_HOURS_TO_EXPIRY, or 0 to disable")
 	check(c.PollInterval >= 10*time.Second, "POLL_INTERVAL_SECONDS must be at least 10")
 	check(c.ReevalInterval > 0, "REEVAL_INTERVAL_HOURS must be positive")
+	check(c.ReevalShare >= 0 && c.ReevalShare <= 1, "REEVAL_INTERVAL_SHARE must be from 0 to 1")
+	check(c.ScreenEdgeShare >= 0 && c.ScreenEdgeShare <= 1, "SCREEN_EDGE_SHARE must be from 0 to 1")
+	check(c.ScreenMaxSearches > 0, "SCREEN_MAX_SEARCHES must be positive")
+	check(c.ScreenPricing.InputPerMTok >= 0 && c.ScreenPricing.OutputPerMTok >= 0,
+		"SCREEN_INPUT_USD_PER_MTOK and SCREEN_OUTPUT_USD_PER_MTOK must not be negative")
 	check(c.StalePriceMove >= 0, "STALE_PRICE_MOVE_CENTS must not be negative")
 	check(c.OrderCooldown >= 0, "ORDER_COOLDOWN_HOURS must not be negative")
 	check(c.MaxForecastsPerCycle > 0, "MAX_FORECASTS_PER_CYCLE must be positive")

@@ -234,3 +234,43 @@ KALSHI_KEY_ID=
 		t.Error("malformed line was accepted")
 	}
 }
+
+func TestScreening(t *testing.T) {
+	setEnv(t, map[string]string{"AI_API_KEY": "k"})
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ScreenModel != "" || c.ScreenEdgeShare != 0.5 || c.ScreenMaxSearches != 1 || c.ReevalShare != 0.25 {
+		t.Errorf("defaults: model=%q share=%v searches=%d reeval share=%v", c.ScreenModel, c.ScreenEdgeShare, c.ScreenMaxSearches, c.ReevalShare)
+	}
+
+	setEnv(t, map[string]string{"AI_API_KEY": "k", "AI_MODEL": "claude-sonnet-5-5", "SCREEN_MODEL": "claude-haiku-5-5"})
+	if c, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	if !c.ScreenWebSearch || c.ScreenPricing.InputPerMTok != 0.10 || c.ScreenPricing.OutputPerMTok != 0.50 ||
+		c.ScreenPricing.PerSearch != c.Pricing.PerSearch || c.Pricing.InputPerMTok != 2 {
+		t.Errorf("screen pricing = %+v, main = %+v, web search = %v", c.ScreenPricing, c.Pricing, c.ScreenWebSearch)
+	}
+
+	// A screen model with no known price is costed as the main model, so
+	// spend is over-counted and not missed.
+	setEnv(t, map[string]string{"AI_API_KEY": "k", "AI_MODEL": "claude-sonnet-5-5", "SCREEN_MODEL": "some-new-model"})
+	if c, err = Load(); err != nil || c.ScreenPricing != c.Pricing {
+		t.Errorf("screen pricing = %+v, want %+v; err = %v", c.ScreenPricing, c.Pricing, err)
+	}
+
+	setEnv(t, map[string]string{"AI_PROVIDER": "openai", "AI_API_KEY": "k", "AI_MODEL": "big", "SCREEN_MODEL": "small",
+		"SCREEN_INPUT_USD_PER_MTOK": "0.2", "SCREEN_OUTPUT_USD_PER_MTOK": "0.8"})
+	if c, err = Load(); err != nil || c.ScreenWebSearch || c.ScreenPricing.InputPerMTok != 0.2 || c.ScreenPricing.OutputPerMTok != 0.8 {
+		t.Errorf("openai screen: web search = %v, pricing = %+v, err = %v", c.ScreenWebSearch, c.ScreenPricing, err)
+	}
+
+	for name, value := range map[string]string{"SCREEN_EDGE_SHARE": "1.5", "SCREEN_MAX_SEARCHES": "0", "REEVAL_INTERVAL_SHARE": "2"} {
+		setEnv(t, map[string]string{"AI_API_KEY": "k", name: value})
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s=%s: err = %v", name, value, err)
+		}
+	}
+}

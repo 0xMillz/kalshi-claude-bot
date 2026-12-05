@@ -310,3 +310,20 @@ func TestPrefilter(t *testing.T) {
 		}
 	})
 }
+
+func TestBestEdge(t *testing.T) {
+	q := Quote{YesAsk: 0.48, NoAsk: 0.56}
+	// NO at 0.56 with an 80% chance, less the 0.07 × 0.56 × 0.44 fee.
+	if got, want := BestEdge(0.20, q, 0.07), 0.80-0.56-0.07*0.56*0.44; math.Abs(got-want) > 1e-9 {
+		t.Errorf("edge on NO = %v, want %v", got, want)
+	}
+	if got, want := BestEdge(0.70, q, 0.07), 0.70-0.48-0.07*0.48*0.52; math.Abs(got-want) > 1e-9 {
+		t.Errorf("edge on YES = %v, want %v", got, want)
+	}
+	if got := BestEdge(0.46, q, 0.07); got >= 0 {
+		t.Errorf("edge inside the spread = %v, want negative", got)
+	}
+	if got := BestEdge(0.99, Quote{YesAsk: 0.48}, 0.07); !math.IsInf(got, -1) {
+		t.Errorf("edge on a one-sided quote = %v, want -Inf", got)
+	}
+}

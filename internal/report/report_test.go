@@ -98,3 +98,31 @@ func TestRenderWarnsAboutASmallSample(t *testing.T) {
 		t.Errorf("empty report = %s", out.String())
 	}
 }
+
+func TestRenderSetsModelCostAgainstProfit(t *testing.T) {
+	now := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	in := Input{
+		GeneratedAt: now, TotalForecasts: 2, TotalMarkets: 1, FirstForecast: now, LastForecast: now, ModelCostUSD: 1.25,
+		Forecasts: []Forecast{{Ticker: "A", Probability: 0.9, MarketMid: 0.6, Yes: true}},
+		Trades:    []Trade{{Ticker: "A", Side: "yes", Contracts: 10, USD: 6, FeeUSD: 0.2, Won: true}},
+	}
+	var out strings.Builder
+	if err := Render(&out, Build(in)); err != nil {
+		t.Fatal(err)
+	}
+	// Ten contracts pay $10 against $6.20 paid in; the model cost $1.25.
+	for _, want := range []string{"| Live | 1 | 1 | $6.20 | +$3.80 |", "**Live profit less model cost:** +$2.55"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("report is missing %q:\n%s", want, out.String())
+		}
+	}
+
+	in.ModelCostUSD = -1
+	out.Reset()
+	if err := Render(&out, Build(in)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "less model cost") {
+		t.Errorf("an unknown model cost was set against profit:\n%s", out.String())
+	}
+}
