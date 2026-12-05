@@ -149,19 +149,31 @@ func (c Config) HasKalshiCredentials() bool {
 // Load reads the configuration from the environment, reporting every invalid
 // or missing setting at once.
 func Load() (Config, error) {
-	r := reader{}
+	c, r := load()
+	return c, errors.Join(r.errs...)
+}
+
+// Settings returns the name of every variable Load reads, in the order it
+// reads them, and the names some had before, each mapped to its current one.
+func Settings() (names []string, renamed map[string]string) {
+	_, r := load()
+	return r.names, r.renamed
+}
+
+func load() (Config, *reader) {
+	r := &reader{renamed: map[string]string{}}
 	c := Config{
 		KalshiBaseURL:        r.str("KALSHI_BASE_URL", "https://external-api.demo.kalshi.co/trade-api/v2"),
 		KalshiKeyID:          r.str("KALSHI_KEY_ID", ""),
 		KalshiPrivateKeyPath: r.str("KALSHI_PRIVATE_KEY_PATH", ""),
 
 		Provider:    strings.ToLower(r.str("AI_PROVIDER", ProviderAnthropic)),
-		APIKey:      r.str(either("AI_API_KEY", "ANTHROPIC_API_KEY"), ""),
-		Model:       r.str(either("AI_MODEL", "CLAUDE_MODEL"), ""),
+		APIKey:      r.str(r.either("AI_API_KEY", "ANTHROPIC_API_KEY"), ""),
+		Model:       r.str(r.either("AI_MODEL", "CLAUDE_MODEL"), ""),
 		BaseURL:     strings.TrimRight(r.str("AI_BASE_URL", ""), "/"),
-		Effort:      strings.ToLower(r.str(either("AI_EFFORT", "CLAUDE_EFFORT"), "")),
-		WebSearch:   r.boolean(either("AI_WEB_SEARCH", "CLAUDE_WEB_SEARCH"), true),
-		MaxSearches: r.integer(either("AI_MAX_SEARCHES", "CLAUDE_MAX_SEARCHES"), 3),
+		Effort:      strings.ToLower(r.str(r.either("AI_EFFORT", "CLAUDE_EFFORT"), "")),
+		WebSearch:   r.boolean(r.either("AI_WEB_SEARCH", "CLAUDE_WEB_SEARCH"), true),
+		MaxSearches: r.integer(r.either("AI_MAX_SEARCHES", "CLAUDE_MAX_SEARCHES"), 3),
 
 		ScreenModel:       r.str("SCREEN_MODEL", ""),
 		ScreenWebSearch:   r.boolean("SCREEN_WEB_SEARCH", true),
@@ -174,8 +186,8 @@ func Load() (Config, error) {
 
 		MonthlyBudgetUSD: r.float("MONTHLY_BUDGET_USD", 0),
 		Pricing: budget.Pricing{
-			InputPerMTok:  r.float(either("AI_INPUT_USD_PER_MTOK", "CLAUDE_INPUT_USD_PER_MTOK"), 0),
-			OutputPerMTok: r.float(either("AI_OUTPUT_USD_PER_MTOK", "CLAUDE_OUTPUT_USD_PER_MTOK"), 0),
+			InputPerMTok:  r.float(r.either("AI_INPUT_USD_PER_MTOK", "CLAUDE_INPUT_USD_PER_MTOK"), 0),
+			OutputPerMTok: r.float(r.either("AI_OUTPUT_USD_PER_MTOK", "CLAUDE_OUTPUT_USD_PER_MTOK"), 0),
 			PerSearch:     r.float("WEB_SEARCH_USD_PER_1000", 10) / 1000,
 		},
 
@@ -256,7 +268,7 @@ func Load() (Config, error) {
 		r.fail("LOG_LEVEL", "must be debug, info, warn, or error")
 	}
 	r.errs = append(r.errs, c.validate()...)
-	return c, errors.Join(r.errs...)
+	return c, r
 }
 
 func (c Config) validate() []error {
@@ -332,20 +344,33 @@ func (c Config) validate() []error {
 
 // either returns the first of the keys that is set, so a setting keeps
 // working under the name it had before other providers were supported.
-func either(key, former string) string {
+func (r *reader) either(key, former string) string {
+	r.renamed[former] = key
+	r.note(key)
 	if strings.TrimSpace(os.Getenv(key)) == "" && strings.TrimSpace(os.Getenv(former)) != "" {
 		return former
 	}
 	return key
 }
 
-type reader struct{ errs []error }
+type reader struct {
+	errs    []error
+	names   []string
+	renamed map[string]string
+}
+
+func (r *reader) note(key string) {
+	if _, former := r.renamed[key]; !former && !slices.Contains(r.names, key) {
+		r.names = append(r.names, key)
+	}
+}
 
 func (r *reader) fail(key, problem string) {
 	r.errs = append(r.errs, fmt.Errorf("%s %s", key, problem))
 }
 
 func (r *reader) str(key, fallback string) string {
+	r.note(key)
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
 	}
@@ -409,15 +434,81 @@ func (r *reader) list(key string) []string {
 // LoadDotEnv sets variables from a KEY=VALUE file without overriding ones
 // already present in the environment. A missing file is not an error.
 func LoadDotEnv(path string) error {
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	vars, err := readDotEnv(path)
 	if err != nil {
 		return err
 	}
+	for _, v := range vars {
+		if _, set := os.LookupEnv(v.key); !set {
+			if err := os.Setenv(v.key, v.value); err != nil {
+				return fmt.Errorf("%s:%d: %w", path, v.line, err)
+			}
+		}
+	}
+	return nil
+}
+
+// EnvFileDiff is how the names in a KEY=VALUE file differ from the settings
+// the bot reads.
+type EnvFileDiff struct {
+	// Missing settings are not in the file and run on their defaults.
+	Missing []string
+	// Renamed entries still work under a former name, given as "OLD (now NEW)".
+	Renamed []string
+	// Unknown entries are not settings and have no effect.
+	Unknown []string
+}
+
+func (d EnvFileDiff) Empty() bool {
+	return len(d.Missing)+len(d.Renamed)+len(d.Unknown) == 0
+}
+
+// CompareDotEnv reports how the names in the file at path differ from
+// Settings. A missing file differs in nothing.
+func CompareDotEnv(path string) (EnvFileDiff, error) {
+	vars, err := readDotEnv(path)
+	if err != nil || vars == nil {
+		return EnvFileDiff{}, err
+	}
+	names, renamed := Settings()
+	present := map[string]bool{}
+	var d EnvFileDiff
+	for _, v := range vars {
+		switch now, former := renamed[v.key]; {
+		case former:
+			present[now] = true
+			d.Renamed = append(d.Renamed, fmt.Sprintf("%s (now %s)", v.key, now))
+		case slices.Contains(names, v.key):
+			present[v.key] = true
+		default:
+			d.Unknown = append(d.Unknown, v.key)
+		}
+	}
+	for _, name := range names {
+		if !present[name] {
+			d.Missing = append(d.Missing, name)
+		}
+	}
+	return d, nil
+}
+
+type envVar struct {
+	key, value string
+	line       int
+}
+
+// readDotEnv returns nil for a missing file.
+func readDotEnv(path string) ([]envVar, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 	defer f.Close()
 
+	vars := []envVar{}
 	scanner := bufio.NewScanner(f)
 	for n := 1; scanner.Scan(); n++ {
 		line := strings.TrimSpace(scanner.Text())
@@ -427,7 +518,7 @@ func LoadDotEnv(path string) error {
 		key, value, ok := strings.Cut(strings.TrimPrefix(line, "export "), "=")
 		key = strings.TrimSpace(key)
 		if !ok || key == "" {
-			return fmt.Errorf("%s:%d: expected KEY=VALUE", path, n)
+			return nil, fmt.Errorf("%s:%d: expected KEY=VALUE", path, n)
 		}
 		value = strings.TrimSpace(value)
 		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
@@ -435,11 +526,7 @@ func LoadDotEnv(path string) error {
 		} else if i := strings.Index(value, " #"); i >= 0 {
 			value = strings.TrimSpace(value[:i])
 		}
-		if _, set := os.LookupEnv(key); !set {
-			if err := os.Setenv(key, value); err != nil {
-				return fmt.Errorf("%s:%d: %w", path, n, err)
-			}
-		}
+		vars = append(vars, envVar{key, value, n})
 	}
-	return scanner.Err()
+	return vars, scanner.Err()
 }

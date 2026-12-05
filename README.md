@@ -509,7 +509,9 @@ sqlite3 kalshi-bot.db "select date(evaluated_at,'unixepoch') day, model, stage, 
 ## Configuration
 
 All settings are environment variables; `.env` is loaded if present (`-env <path>` to use another
-file). [.env.example](.env.example) documents every one. The main ones:
+file). [.env.example](.env.example) documents every one, and a test fails if it stops matching what
+the bot reads. At startup the bot warns when the settings file lacks a setting that `.env.example`
+has, uses a name that has since changed, or holds a name that is not a setting. The main ones:
 
 | Variable | Default | Purpose |
 | - | - | - |

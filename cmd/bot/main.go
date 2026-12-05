@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"golang.org/x/term"
@@ -49,6 +50,14 @@ func run() error {
 	}
 	logger := logging.New(os.Stderr, cfg.LogFormat, cfg.LogLevel)
 	slog.SetDefault(logger)
+	if diff, err := config.CompareDotEnv(*envFile); err != nil {
+		return fmt.Errorf("load %s: %w", *envFile, err)
+	} else if !diff.Empty() {
+		logger.Warn("settings file is out of step with .env.example", "file", *envFile,
+			"missing_so_on_defaults", strings.Join(diff.Missing, " "),
+			"renamed", strings.Join(diff.Renamed, ", "),
+			"not_a_setting", strings.Join(diff.Unknown, " "))
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

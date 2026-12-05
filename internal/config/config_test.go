@@ -4,26 +4,19 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
 
-var allKeys = []string{
-	"KALSHI_BASE_URL", "KALSHI_KEY_ID", "KALSHI_PRIVATE_KEY_PATH", "ANTHROPIC_API_KEY", "CLAUDE_MODEL",
-	"AI_PROVIDER", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL", "AI_EFFORT", "AI_WEB_SEARCH", "AI_MAX_SEARCHES",
-	"FORECAST_WEIGHT", "FORECAST_WEIGHT_PRIOR", "FORECAST_WEIGHT_PRIOR_MARKETS", "AI_INPUT_USD_PER_MTOK", "AI_OUTPUT_USD_PER_MTOK", "CLAUDE_INPUT_USD_PER_MTOK", "CLAUDE_OUTPUT_USD_PER_MTOK", "MONTHLY_BUDGET_USD",
-	"CLAUDE_EFFORT", "CLAUDE_WEB_SEARCH", "CLAUDE_MAX_SEARCHES", "BANKROLL_USD", "MIN_EDGE", "MAX_EDGE",
-	"KELLY_FRACTION", "MAX_BET_PCT", "MAX_TOTAL_EXPOSURE_PCT", "MAX_DAILY_LOSS_USD", "TAKER_FEE_RATE",
-	"MAX_SPREAD_CENTS", "MIN_HOURS_TO_EXPIRY", "MAX_DAYS_TO_EXPIRY", "MIN_VOLUME_24H", "SERIES_TICKERS",
-	"POLL_INTERVAL_SECONDS", "REEVAL_INTERVAL_HOURS", "STALE_PRICE_MOVE_CENTS", "ORDER_COOLDOWN_HOURS",
-	"MAX_FORECASTS_PER_CYCLE", "MAX_FORECASTS_PER_DAY", "MAX_FORECASTS_PER_EVENT", "MAX_MARKETS_PER_SCAN",
-	"DRY_RUN", "DB_PATH", "LOG_LEVEL", "LOG_FORMAT",
-}
-
 func setEnv(t *testing.T, vars map[string]string) {
 	t.Helper()
-	for _, k := range allKeys {
+	names, renamed := Settings()
+	for _, k := range names {
+		t.Setenv(k, "")
+	}
+	for k := range renamed {
 		t.Setenv(k, "")
 	}
 	for k, v := range vars {
@@ -281,5 +274,74 @@ func TestScreening(t *testing.T) {
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
 			t.Errorf("%s=%s: err = %v", name, value, err)
 		}
+	}
+}
+
+func TestExampleFileListsExactlyTheSettingsTheBotReads(t *testing.T) {
+	d, err := CompareDotEnv(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Empty() {
+		t.Errorf(".env.example is out of step with config.Load: missing %v, renamed %v, unknown %v", d.Missing, d.Renamed, d.Unknown)
+	}
+}
+
+func TestExampleFileShowsTheDefaults(t *testing.T) {
+	setEnv(t, map[string]string{"AI_API_KEY": "sk-test"})
+	want, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars, err := readDotEnv(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vars {
+		if v.key != "AI_API_KEY" {
+			t.Setenv(v.key, v.value)
+		}
+	}
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("loading .env.example changes the configuration from the defaults:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestCompareDotEnv(t *testing.T) {
+	names, _ := Settings()
+	var b strings.Builder
+	for _, name := range names {
+		switch name {
+		case "MIN_EDGE":
+		case "AI_MODEL":
+			b.WriteString("CLAUDE_MODEL=claude-sonnet-5-5\n")
+		default:
+			b.WriteString(name + "=\n")
+		}
+	}
+	b.WriteString("MIN_EGDE=0.05\n")
+	path := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := CompareDotEnv(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := EnvFileDiff{
+		Missing: []string{"MIN_EDGE"},
+		Renamed: []string{"CLAUDE_MODEL (now AI_MODEL)"},
+		Unknown: []string{"MIN_EGDE"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+
+	if d, err := CompareDotEnv(filepath.Join(t.TempDir(), "missing.env")); err != nil || !d.Empty() {
+		t.Errorf("a missing file should differ in nothing: %+v, %v", d, err)
 	}
 }
