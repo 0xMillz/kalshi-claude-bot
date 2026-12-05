@@ -48,8 +48,9 @@ type Weight struct {
 	// Used is what the bot trades on after allowing for the sample size.
 	Fitted, Used float64
 	// Closed marks a category the bot has stopped forecasting and buying in
-	// because the market price clearly beat the forecasts there.
-	Closed bool
+	// because the market price clearly beat the forecasts there. KeptOpen
+	// marks one that record would have closed but for the configuration.
+	Closed, KeptOpen bool
 }
 
 // Trust is the weighting between forecast and price that orders are sized on.
@@ -388,8 +389,13 @@ func Render(w io.Writer, r Report) error {
 			return w.Used
 		}
 		p("| Overall | %d | %.0f%% | %.0f%% |\n", t.Overall.N, t.Overall.Fitted*100, used(t.Overall)*100)
-		closed := false
+		closed, keptOpen := false, false
 		for _, c := range t.Categories {
+			if c.KeptOpen && !t.Fixed {
+				keptOpen = true
+				p("| %s | %d | %.0f%% | %.0f%% (kept open) |\n", cmp.Or(c.Category, "Unknown"), c.N, c.Fitted*100, used(c)*100)
+				continue
+			}
 			if c.Closed && !t.Fixed {
 				closed = true
 				p("| %s | %d | %.0f%% | closed |\n", cmp.Or(c.Category, "Unknown"), c.N, c.Fitted*100)
@@ -401,6 +407,9 @@ func Render(w io.Writer, r Report) error {
 		if closed {
 			p("A closed category is one where the market price beat the forecasts by more than chance would explain (the 95%% interval on the Brier difference lies wholly on the market's side). ")
 			p("Nothing in it is forecast or bought, so its record no longer changes and it stays closed until CLOSE_CATEGORY_MIN_MARKETS is raised or set to 0. Positions already held there are kept to settlement.\n\n")
+		}
+		if keptOpen {
+			p("A category marked \"kept open\" has a record that would have closed it, and is still traded because it is listed in NEVER_CLOSE_CATEGORIES.\n\n")
 		}
 	}
 

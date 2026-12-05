@@ -132,7 +132,7 @@ func (b *Bot) Report(ctx context.Context, w io.Writer) error {
 	}
 	for _, c := range weights.Categories {
 		in.Trust.Categories = append(in.Trust.Categories,
-			report.Weight{Category: c.Category, N: c.N, Fitted: c.Fitted, Used: c.Weight, Closed: c.Closed})
+			report.Weight{Category: c.Category, N: c.N, Fitted: c.Fitted, Used: c.Weight, Closed: c.Closed, KeptOpen: c.KeptOpen})
 	}
 	return report.Render(w, report.Build(in))
 }

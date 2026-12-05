@@ -1407,10 +1407,18 @@ func TestCategoryIsClosedOnceTheMarketHasClearlyBeatenIt(t *testing.T) {
 		t.Errorf("forecaster calls = %v; a market in a closed category was forecast", got)
 	}
 
-	// With closing off the category is only weighted down, and is forecast.
-	h.bot.cfg.CloseCategoryMinMarkets = 0
+	// Named as never to close, the category is only weighted down, and is
+	// forecast.
+	h.bot.cfg.NeverCloseCategories = []string{"test"}
 	h.cycle(t)
 	if got := h.fc.called(); !slices.Contains(got, "NEXT") {
-		t.Errorf("forecaster calls = %v; NEXT was not forecast with closing turned off", got)
+		t.Errorf("forecaster calls = %v; NEXT was not forecast in a category kept open", got)
+	}
+	out.Reset()
+	if err := h.bot.Report(context.Background(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := "(kept open) |"; !strings.Contains(out.String(), want) {
+		t.Errorf("report is missing %q:\n%s", want, out.String())
 	}
 }

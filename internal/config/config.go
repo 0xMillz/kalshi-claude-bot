@@ -76,6 +76,8 @@ type Config struct {
 	// before it can be closed for scoring clearly worse than the price.
 	// Zero never closes one. It applies only when the weight is fitted.
 	CloseCategoryMinMarkets int
+	// NeverCloseCategories keep their fitted weight whatever their record.
+	NeverCloseCategories []string
 
 	MaxSpread       float64
 	MinTimeToExpiry time.Duration
@@ -190,6 +192,7 @@ func Load() (Config, error) {
 		ForecastWeightPrior:        r.float("FORECAST_WEIGHT_PRIOR", 0.5),
 		ForecastWeightPriorMarkets: r.float("FORECAST_WEIGHT_PRIOR_MARKETS", 20),
 		CloseCategoryMinMarkets:    r.integer("CLOSE_CATEGORY_MIN_MARKETS", 5),
+		NeverCloseCategories:       r.list("NEVER_CLOSE_CATEGORIES"),
 
 		MaxSpread:       r.float("MAX_SPREAD_CENTS", 10) / 100,
 		MinTimeToExpiry: r.duration("MIN_HOURS_TO_EXPIRY", 24, time.Hour),

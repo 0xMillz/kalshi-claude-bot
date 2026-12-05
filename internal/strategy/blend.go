@@ -35,6 +35,9 @@ type CategoryWeight struct {
 	// category by more than chance would explain. Weight is then zero, so
 	// nothing in the category is forecast or bought.
 	Closed bool
+	// KeptOpen is set when the record would have closed the category but
+	// it was named as one never to close.
+	KeptOpen bool
 }
 
 // Weights is how far the model's forecast is trusted against the market
@@ -77,8 +80,9 @@ func (w Weights) Closed(category string) bool {
 // That pull is slow to give up on a category the model is bad at. So a
 // category with at least closeAfter resolved markets is closed outright once
 // the 95% interval on its Brier score against the market's lies wholly on
-// the market's side. Zero never closes one.
-func FitWeights(samples []Sample, prior, priorMarkets float64, closeAfter int) Weights {
+// the market's side. Zero never closes one, and the categories named in
+// neverClose keep their weight whatever their record.
+func FitWeights(samples []Sample, prior, priorMarkets float64, closeAfter int, neverClose ...string) Weights {
 	prior = min(max(prior, 0), 1)
 	shrink := func(n int, fitted, toward float64) float64 {
 		if float64(n)+priorMarkets <= 0 {
@@ -104,7 +108,11 @@ func FitWeights(samples []Sample, prior, priorMarkets float64, closeAfter int) W
 		}
 		c := CategoryWeight{Category: names[key], N: n, Fitted: fitted, Weight: shrink(n, fitted, w.Overall)}
 		if closeAfter > 0 && n >= closeAfter && marketClearlyBetter(group) {
-			c.Closed, c.Weight = true, 0
+			if slices.ContainsFunc(neverClose, func(name string) bool { return strings.EqualFold(name, c.Category) }) {
+				c.KeptOpen = true
+			} else {
+				c.Closed, c.Weight = true, 0
+			}
 		}
 		w.Categories = append(w.Categories, c)
 	}

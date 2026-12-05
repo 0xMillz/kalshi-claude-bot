@@ -1,6 +1,9 @@
 package strategy
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestBlend(t *testing.T) {
 	for _, tc := range []struct{ model, market, weight, want float64 }{
@@ -92,6 +95,11 @@ func TestFitWeightsClosesACategoryTheMarketClearlyBeat(t *testing.T) {
 	}
 	if w.Closed("Unseen") || !approx(w.For("Unseen"), w.Overall) {
 		t.Errorf("a category with no record was closed or weighted apart from the overall")
+	}
+	kept := FitWeights(samples, 0.5, 20, 5, "bad")
+	bad := slices.IndexFunc(kept.Categories, func(c CategoryWeight) bool { return c.Category == "Bad" })
+	if kept.Closed("Bad") || kept.For("Bad") <= 0 || !kept.Categories[bad].KeptOpen {
+		t.Errorf("Bad was named as never to close: %+v", kept.Categories)
 	}
 	if w := FitWeights(samples, 0.5, 20, 6); w.Closed("Bad") {
 		t.Error("Bad was closed on five markets when six are required")

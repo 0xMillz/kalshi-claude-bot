@@ -1070,7 +1070,8 @@ func (b *Bot) fitWeights(ctx context.Context) (strategy.Weights, error) {
 	if !b.cfg.ForecastWeightAuto {
 		closeAfter = 0
 	}
-	return strategy.FitWeights(samples, b.cfg.ForecastWeightPrior, b.cfg.ForecastWeightPriorMarkets, closeAfter), nil
+	return strategy.FitWeights(samples, b.cfg.ForecastWeightPrior, b.cfg.ForecastWeightPriorMarkets, closeAfter,
+		b.cfg.NeverCloseCategories...), nil
 }
 
 // inClosedCategory reports whether the market's category has been closed

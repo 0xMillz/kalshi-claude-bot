@@ -320,6 +320,9 @@ closed: nothing in it is forecast or bought. The bot logs a warning when that ha
 
 - A closed category collects no new forecasts, so its record cannot improve and it stays closed
   until `CLOSE_CATEGORY_MIN_MARKETS` is raised, or set to `0` to turn closing off.
+- `NEVER_CLOSE_CATEGORIES` lists categories to keep trading whatever their record, for example
+  when the record comes from a kind of market the bot no longer enters. They keep their fitted
+  weight, and `-report` marks them `kept open`.
 - Markets in one category often move together (seven bitcoin thresholds are close to one bet), so
   five markets is less evidence than it sounds. The rule leans toward closing early because
   staying out costs nothing but a missed chance.
@@ -522,6 +525,7 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `FORECAST_WEIGHT` | `auto` | Weight on the forecast against the price: fitted from resolved markets, or a fixed 0 to 1 |
 | `MAX_EDGE` | `0.30` | Skip an order when the forecast itself is further than this from the price. `0` disables |
 | `CLOSE_CATEGORY_MIN_MARKETS` | `5` | Resolved markets a category needs before it can be closed for scoring clearly worse than the price. `0` never closes one |
+| `NEVER_CLOSE_CATEGORIES` | empty | Categories exempt from that rule |
 | `KELLY_FRACTION` | `0.25` | Share of full Kelly |
 | `MAX_BET_PCT` | `0.02` | Per-position cap, share of bankroll |
 | `MAX_DAILY_LOSS_USD` | `10` | Circuit breaker threshold |
