@@ -327,3 +327,24 @@ func TestBestEdge(t *testing.T) {
 		t.Errorf("edge on a one-sided quote = %v, want -Inf", got)
 	}
 }
+
+func TestMaxEdgeIsMeasuredOnTheForecastNotTheBlend(t *testing.T) {
+	p := testParams()
+	// A 95% forecast blended down to 60% leaves a 10c edge at a 0.50 ask,
+	// but the forecast itself is 45 points from the price.
+	in := testInput(0.60)
+	in.Forecast = 0.95
+	if d := p.Decide(in); d.Trade || !strings.Contains(d.Reason, "plausibility cap") {
+		t.Errorf("decision = %+v, want a skip at the plausibility cap", d)
+	}
+	in.Forecast = 0.75
+	if d := p.Decide(in); !d.Trade || d.Side != Yes || !approx(d.WinProb, 0.60) {
+		t.Errorf("decision = %+v, want YES sized on the 60%% blend", d)
+	}
+	// On NO the gap is taken from the other side of the forecast.
+	in = testInput(0.38)
+	in.Forecast = 0.05
+	if d := p.Decide(in); d.Trade || !strings.Contains(d.Reason, "plausibility cap") {
+		t.Errorf("decision = %+v, want a skip at the plausibility cap", d)
+	}
+}

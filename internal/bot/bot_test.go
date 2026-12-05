@@ -1070,6 +1070,8 @@ func TestPriceMoveReviewsAPositionWorthReviewing(t *testing.T) {
 func TestForecastWeightShrinksTheEdgeTowardThePrice(t *testing.T) {
 	cfg := testConfig(false)
 	cfg.ForecastWeight = 0.25
+	// The 2% forecast is 42 points from the NO price.
+	cfg.MaxEdge = 0.50
 	h := newHarness(t, cfg, true)
 	h.kalshi.markets = []fakeMarket{liquidMarket("NEAR"), liquidMarket("FAR")}
 	// Against a 0.46 mid, a 30% forecast blends to 42% and a 2% one to 35%.
@@ -1357,5 +1359,58 @@ func TestOldForecastIsRefreshedBeforeItIsTradedOn(t *testing.T) {
 	orders, err := h.store.OrdersSince(context.Background(), testNow.Add(-time.Hour), true)
 	if err != nil || len(orders) != 0 {
 		t.Errorf("orders = %+v, err = %v; the fresh forecast shows no edge", orders, err)
+	}
+}
+
+func TestForecastFarFromThePriceIsNotTradedHoweverItBlends(t *testing.T) {
+	cfg := testConfig(false)
+	cfg.ForecastWeight = 0.25
+	h := newHarness(t, cfg, true)
+	h.kalshi.markets = []fakeMarket{liquidMarket("FAR")}
+	// Blended with a 0.46 mid this leaves 7c on NO, but the forecast itself
+	// is 42 points from the price, over the 30-point cap.
+	h.fc.forecasts["FAR"] = forecast(0.02)
+
+	h.cycle(t)
+	if orders := h.kalshi.orders(); len(orders) != 0 {
+		t.Errorf("orders = %v, want none", orders)
+	}
+}
+
+func TestCategoryIsClosedOnceTheMarketHasClearlyBeatenIt(t *testing.T) {
+	cfg := testConfig(true)
+	cfg.ForecastWeightAuto = true
+	cfg.ForecastWeightPrior = 1
+	cfg.ForecastWeightPriorMarkets = 20
+	cfg.CloseCategoryMinMarkets = 2
+	h := newHarness(t, cfg, false)
+	h.kalshi.markets = []fakeMarket{liquidMarket("WRONG1"), liquidMarket("WRONG2")}
+	h.fc.forecasts["WRONG1"] = forecast(0.30)
+	h.fc.forecasts["WRONG2"] = forecast(0.30)
+	h.cycle(t)
+
+	// Both resolve YES, so the 46% price was nearer than the 30% forecast
+	// each time and by the same margin.
+	h.kalshi.markets[0].result, h.kalshi.markets[1].result = "yes", "yes"
+	var out strings.Builder
+	if err := h.bot.Report(context.Background(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := "| Test | 2 | 0% | closed |"; !strings.Contains(out.String(), want) {
+		t.Errorf("report is missing %q:\n%s", want, out.String())
+	}
+
+	h.kalshi.markets = append(h.kalshi.markets, liquidMarket("NEXT"))
+	h.fc.forecasts["NEXT"] = forecast(0.30)
+	h.cycle(t)
+	if got := h.fc.called(); slices.Contains(got, "NEXT") {
+		t.Errorf("forecaster calls = %v; a market in a closed category was forecast", got)
+	}
+
+	// With closing off the category is only weighted down, and is forecast.
+	h.bot.cfg.CloseCategoryMinMarkets = 0
+	h.cycle(t)
+	if got := h.fc.called(); !slices.Contains(got, "NEXT") {
+		t.Errorf("forecaster calls = %v; NEXT was not forecast with closing turned off", got)
 	}
 }

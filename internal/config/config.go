@@ -72,6 +72,10 @@ type Config struct {
 	// it counts for against the fitted value.
 	ForecastWeightPrior        float64
 	ForecastWeightPriorMarkets float64
+	// CloseCategoryMinMarkets is how many resolved markets a category needs
+	// before it can be closed for scoring clearly worse than the price.
+	// Zero never closes one. It applies only when the weight is fitted.
+	CloseCategoryMinMarkets int
 
 	MaxSpread       float64
 	MinTimeToExpiry time.Duration
@@ -185,6 +189,7 @@ func Load() (Config, error) {
 
 		ForecastWeightPrior:        r.float("FORECAST_WEIGHT_PRIOR", 0.5),
 		ForecastWeightPriorMarkets: r.float("FORECAST_WEIGHT_PRIOR_MARKETS", 20),
+		CloseCategoryMinMarkets:    r.integer("CLOSE_CATEGORY_MIN_MARKETS", 5),
 
 		MaxSpread:       r.float("MAX_SPREAD_CENTS", 10) / 100,
 		MinTimeToExpiry: r.duration("MIN_HOURS_TO_EXPIRY", 24, time.Hour),
@@ -292,6 +297,8 @@ func (c Config) validate() []error {
 	check(c.ForecastWeight >= 0 && c.ForecastWeight <= 1, "FORECAST_WEIGHT must be auto or a number from 0 to 1")
 	check(c.ForecastWeightPrior >= 0 && c.ForecastWeightPrior <= 1, "FORECAST_WEIGHT_PRIOR must be from 0 to 1")
 	check(c.ForecastWeightPriorMarkets >= 0, "FORECAST_WEIGHT_PRIOR_MARKETS must not be negative")
+	check(c.CloseCategoryMinMarkets == 0 || c.CloseCategoryMinMarkets >= 2,
+		"CLOSE_CATEGORY_MIN_MARKETS must be at least 2, or 0 to disable")
 	check(c.TakerFeeRate >= 0 && c.TakerFeeRate < 1, "TAKER_FEE_RATE must be in [0, 1)")
 	check(c.MaxSpread > 0 && c.MaxSpread < 1, "MAX_SPREAD_CENTS must be between 0 and 100")
 	check(c.MinTimeToExpiry >= 0, "MIN_HOURS_TO_EXPIRY must not be negative")

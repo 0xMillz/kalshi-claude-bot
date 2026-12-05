@@ -304,6 +304,32 @@ weight of 0.2 and a price of 50¢, the forecast has to be above roughly 90% or b
 `FORECAST_WEIGHT` also takes a fixed number from 0 to 1. `FORECAST_WEIGHT=1` restores trading on
 the forecast alone.
 
+**The two limits together.** Blending shrinks every gap, so at a low weight only a forecast far
+from the price clears `MIN_EDGE`. `MAX_EDGE` is measured on the forecast itself, because those are
+the forecasts most likely to be missing something the market knows. Before fees and the spread,
+an order needs the forecast to be between `MIN_EDGE / weight` and `MAX_EDGE` from the price: with
+the defaults, 10 to 30 points at a weight of 0.5, and nothing at all below a weight of about 0.2.
+When that window is empty the bot says so in the log, keeps forecasting and scoring, and starts
+ordering again if the weight rises.
+
+**Closing a category.** The pull toward the overall weight is slow to give up on a category the
+model is bad at. So once a category has `CLOSE_CATEGORY_MIN_MARKETS` (5) resolved markets and the
+95% interval on its Brier score against the market's lies wholly on the market's side, it is
+closed: nothing in it is forecast or bought. The bot logs a warning when that happens and
+`-report` marks the category `closed`. Three things to know:
+
+- A closed category collects no new forecasts, so its record cannot improve and it stays closed
+  until `CLOSE_CATEGORY_MIN_MARKETS` is raised, or set to `0` to turn closing off.
+- Markets in one category often move together (seven bitcoin thresholds are close to one bet), so
+  five markets is less evidence than it sounds. The rule leans toward closing early because
+  staying out costs nothing but a missed chance.
+- Positions already held there are kept to settlement: at a weight of zero the price is taken as
+  fair, so selling at the bid is never worth the fee.
+
+Stated confidence is not used to pick trades beyond skipping `low`. It is recorded with every
+forecast, so whether `high` forecasts score better than the rest can be checked in the database
+before relying on it.
+
 ## The decision in detail
 
 For a probability `p` of YES (the blend above), a YES ask `a_yes` and a NO ask `a_no` (the NO ask is one
@@ -340,8 +366,11 @@ $50, which buys 96 contracts for $48.00 plus $1.68 in fees.
 A trade is skipped when:
 
 - settlement risk is `high`, or the model reports `low` confidence in its own information;
-- the gross edge of the blend exceeds `MAX_EDGE` (a 30-point disagreement with a liquid market usually means the
-  model is missing news, not that it found free money);
+- the forecast itself, before blending, is more than `MAX_EDGE` above the price of the side it
+  favours (a 30-point disagreement with a liquid market usually means the model is missing news,
+  not that it found free money);
+- the market's category has been closed on its record (see "Weighing the forecast against the
+  price");
 - the spread, time to expiry, or volume limits fail;
 - there is no size at the ask, no cash, or no room under `MAX_TOTAL_EXPOSURE_PCT` or
   `MAX_RELATED_EXPOSURE_PCT`;
@@ -491,6 +520,8 @@ file). [.env.example](.env.example) documents every one. The main ones:
 | `BANKROLL_USD` | `100` | Capital to size against |
 | `MIN_EDGE` | `0.05` | Minimum net edge per contract, in dollars |
 | `FORECAST_WEIGHT` | `auto` | Weight on the forecast against the price: fitted from resolved markets, or a fixed 0 to 1 |
+| `MAX_EDGE` | `0.30` | Skip an order when the forecast itself is further than this from the price. `0` disables |
+| `CLOSE_CATEGORY_MIN_MARKETS` | `5` | Resolved markets a category needs before it can be closed for scoring clearly worse than the price. `0` never closes one |
 | `KELLY_FRACTION` | `0.25` | Share of full Kelly |
 | `MAX_BET_PCT` | `0.02` | Per-position cap, share of bankroll |
 | `MAX_DAILY_LOSS_USD` | `10` | Circuit breaker threshold |

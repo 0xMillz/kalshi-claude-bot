@@ -4,6 +4,7 @@
 package strategy
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"time"
@@ -22,7 +23,9 @@ type Params struct {
 	MinEdge float64
 	// MaxEdge rejects apparent edges too large to be credible. A model that
 	// disagrees with a liquid market by this much is usually missing
-	// information rather than seeing something the market does not.
+	// information rather than seeing something the market does not. It is
+	// measured on the model's own forecast, not the blend: blending shrinks
+	// every gap, and would otherwise let through only the largest ones.
 	MaxEdge       float64
 	KellyFraction float64
 	// MaxBetPct caps a single position as a share of bankroll.
@@ -124,7 +127,10 @@ func BestEdge(probability float64, q Quote, feeRate float64) float64 {
 type Input struct {
 	// Probability is the probability that the market resolves YES that the
 	// order is sized on: the forecast, or its blend with the market price.
-	Probability   float64
+	Probability float64
+	// Forecast is the model's own probability of YES before any blending.
+	// Zero means Probability is the forecast.
+	Forecast      float64
 	HighRisk      bool
 	MediumRisk    bool
 	LowConfidence bool
@@ -210,9 +216,12 @@ func (p Params) Decide(in Input) Decision {
 	if best.netEdge < p.MinEdge {
 		return skip("net edge %.4f on %s is under the %.4f minimum", best.netEdge, best.side, p.MinEdge)
 	}
-	gross := best.winProb - best.price
-	if p.MaxEdge > 0 && gross > p.MaxEdge {
-		return skip("gross edge %.4f on %s exceeds the %.4f plausibility cap", gross, best.side, p.MaxEdge)
+	forecastWin := cmp.Or(in.Forecast, in.Probability)
+	if best.side == No {
+		forecastWin = 1 - forecastWin
+	}
+	if gap := forecastWin - best.price; p.MaxEdge > 0 && gap > p.MaxEdge {
+		return skip("forecast is %.4f above the %s price, over the %.4f plausibility cap", gap, best.side, p.MaxEdge)
 	}
 	if best.size < 1 {
 		return skip("no liquidity at the %s ask", best.side)
@@ -257,7 +266,7 @@ func (p Params) Decide(in Input) Decision {
 		Price:         best.price,
 		Fee:           fee,
 		WinProb:       best.winProb,
-		GrossEdge:     gross,
+		GrossEdge:     best.winProb - best.price,
 		NetEdge:       netEdge,
 		KellyFull:     kelly,
 		StakeFraction: fraction,

@@ -158,6 +158,15 @@ func TestForecastWeight(t *testing.T) {
 		t.Errorf("fixed weight: auto=%v weight=%v err=%v", c.ForecastWeightAuto, c.ForecastWeight, err)
 	}
 
+	setEnv(t, map[string]string{"AI_API_KEY": "k"})
+	if c, err = Load(); err != nil || c.CloseCategoryMinMarkets != 5 {
+		t.Errorf("CLOSE_CATEGORY_MIN_MARKETS default = %d, err = %v", c.CloseCategoryMinMarkets, err)
+	}
+	setEnv(t, map[string]string{"AI_API_KEY": "k", "CLOSE_CATEGORY_MIN_MARKETS": "1"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "CLOSE_CATEGORY_MIN_MARKETS") {
+		t.Errorf("CLOSE_CATEGORY_MIN_MARKETS=1: err = %v", err)
+	}
+
 	for _, bad := range []map[string]string{
 		{"FORECAST_WEIGHT": "1.2"}, {"FORECAST_WEIGHT": "often"}, {"FORECAST_WEIGHT_PRIOR": "2"}, {"FORECAST_WEIGHT_PRIOR_MARKETS": "-1"},
 	} {

@@ -233,6 +233,9 @@ type cycleStats struct {
 	screens, screenedOut int
 	// excluded counts candidates in a category listed in EXCLUDE_CATEGORIES.
 	excluded int
+	// closed counts candidates in a category closed because the market
+	// price has clearly beaten the forecasts there.
+	closed int
 	// relatedCapped counts candidates whose group is at MAX_RELATED_EXPOSURE_PCT.
 	relatedCapped int
 	// unfunded counts candidates on an exchange shard holding no cash.
@@ -333,6 +336,10 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 				stats.excluded++
 				continue
 			}
+		}
+		if b.inClosedCategory(ctx, m, now) {
+			stats.closed++
+			continue
 		}
 
 		var groups []string
@@ -469,6 +476,9 @@ func (b *Bot) RunCycle(ctx context.Context) error {
 	}
 	if len(b.cfg.ExcludeCategories) > 0 {
 		attrs = append(attrs, "excluded_by_category", stats.excluded)
+	}
+	if stats.closed > 0 {
+		attrs = append(attrs, "in_closed_category", stats.closed)
 	}
 	if b.cfg.MaxRelatedExposurePct > 0 {
 		attrs = append(attrs, "at_related_cap", stats.relatedCapped)
@@ -1021,6 +1031,18 @@ func (b *Bot) refreshWeights(ctx context.Context) error {
 	if weights.N != b.weights.N || weights.Overall != b.weights.Overall {
 		b.log.Info("forecast weight fitted from resolved markets", "markets", weights.N,
 			"overall_weight", round4(weights.Overall))
+		// Before fees and the spread, a blended edge of MinEdge takes a
+		// forecast MinEdge/weight from the price.
+		if needed := b.cfg.MinEdge / weights.Overall; b.cfg.MaxEdge > 0 && needed > b.cfg.MaxEdge {
+			b.log.Warn("no order can pass at the overall forecast weight: MIN_EDGE needs a forecast further from the price than MAX_EDGE allows. Forecasts are still made and scored, and orders resume if the weight rises",
+				"overall_weight", round4(weights.Overall), "gap_needed", round4(needed), "max_edge", b.cfg.MaxEdge)
+		}
+	}
+	for _, c := range weights.Categories {
+		if c.Closed && !b.weights.Closed(c.Category) {
+			b.log.Warn("category closed to new forecasts and positions: the market price has clearly beaten the forecasts there. CLOSE_CATEGORY_MIN_MARKETS=0 reopens it",
+				"category", c.Category, "resolved_markets", c.N)
+		}
 	}
 	b.weights = weights
 	return nil
@@ -1044,7 +1066,22 @@ func (b *Bot) fitWeights(ctx context.Context) (strategy.Weights, error) {
 			Yes: f.Outcome.Result == store.ResultYes,
 		})
 	}
-	return strategy.FitWeights(samples, b.cfg.ForecastWeightPrior, b.cfg.ForecastWeightPriorMarkets), nil
+	closeAfter := b.cfg.CloseCategoryMinMarkets
+	if !b.cfg.ForecastWeightAuto {
+		closeAfter = 0
+	}
+	return strategy.FitWeights(samples, b.cfg.ForecastWeightPrior, b.cfg.ForecastWeightPriorMarkets, closeAfter), nil
+}
+
+// inClosedCategory reports whether the market's category has been closed
+// on its record. A market whose category cannot be looked up is not treated
+// as closed; it gets the overall weight like any other.
+func (b *Bot) inClosedCategory(ctx context.Context, m kalshi.Market, now time.Time) bool {
+	if !b.cfg.ForecastWeightAuto || len(b.weights.Categories) == 0 {
+		return false
+	}
+	meta, err := b.metadata(ctx, m, now)
+	return err == nil && b.weights.Closed(meta.series.Category)
 }
 
 // forecastWeight is the trust placed in the forecast for this market
@@ -1213,6 +1250,7 @@ func bookQuote(ob kalshi.Orderbook) (q strategy.Quote, yesAsk, noAsk kalshi.Leve
 func (b *Bot) consider(ctx context.Context, m kalshi.Market, rec store.ForecastRecord, acct *account, groups []string, now time.Time) bool {
 	in := strategy.Input{
 		Probability:    rec.Probability,
+		Forecast:       rec.Probability,
 		HighRisk:       rec.SettlementRisk == string(forecaster.High),
 		MediumRisk:     rec.SettlementRisk == string(forecaster.Medium),
 		LowConfidence:  rec.Confidence == string(forecaster.Low),
